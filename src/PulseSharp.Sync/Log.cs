@@ -21,7 +21,7 @@ internal static partial class Log
     [LoggerMessage(
         EventId = 3003,
         Level = LogLevel.Warning,
-        Message = "The server {Server} refused {Count} events from this device because their streams are not allowed for this device. They stay here and are not sent again. Check the streams this app emits to, or the server's PushStreams."
+        Message = "The server {Server} refused {Count} events from this device, because their streams are not allowed for this device or a name is too long. They stay here and are not sent again. The server's log says which. Check the streams this app emits to, or the server's PushStreams."
     )]
     public static partial void SyncRefused(ILogger logger, Uri server, int count);
 

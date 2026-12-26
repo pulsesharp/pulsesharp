@@ -20,8 +20,10 @@ builder.Services.AddPulseSharp(pulse =>
     pulse.On<SaleCompleted>("sales-log", (sale, context, _) =>
     {
         Console.WriteLine($"  [sales-log]     {context.Stream} #{context.StreamPosition}: {sale.Total:C}");
+
         return Task.CompletedTask;
     });
+
     pulse.AddHandler<SaleCompleted, PrintReceipt>();
     pulse.AddJobHandler<ExportDailyReport, ExportDailyReportHandler>();
 });
@@ -50,11 +52,7 @@ foreach (var cursor in await control.GetCursors("print-receipt"))
 Console.WriteLine();
 Console.WriteLine("3. Paper is loaded. Retry the failed receipts.");
 printer.HasPaper = true;
-foreach (var cursor in await control.GetCursors("print-receipt"))
-{
-    await control.Retry(cursor.HandlerName, cursor.Stream);
-}
-
+await control.RetryFailed("print-receipt");
 await Task.Delay(TimeSpan.FromMilliseconds(500));
 
 Console.WriteLine();
@@ -64,6 +62,7 @@ JobInfo? job;
 do
 {
     await Task.Delay(TimeSpan.FromMilliseconds(150));
+
     job = await control.GetJob(jobId);
     Console.WriteLine($"  [job] {job!.State} {job.Done}/{job.Total}");
 }
@@ -87,11 +86,12 @@ public sealed class ExportDailyReportHandler : IJobHandler<ExportDailyReport>
 {
     public async Task Handle(ExportDailyReport job, JobContext context, CancellationToken cancellationToken)
     {
-        const int Pages = 5;
-        for (var page = 1; page <= Pages; page++)
+        const int pages = 5;
+
+        for (var page = 1; page <= pages; page++)
         {
             await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken);
-            await context.Report(page, Pages, cancellationToken);
+            await context.Report(page, pages, cancellationToken);
         }
     }
 }
@@ -112,6 +112,7 @@ public sealed class PrintReceipt(ReceiptPrinter printer) : IEventHandler<SaleCom
         }
 
         Console.WriteLine($"  [print-receipt] Receipt for sale {@event.SaleNumber}: {@event.Total:C}");
+
         return Task.CompletedTask;
     }
 }

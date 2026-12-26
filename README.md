@@ -11,7 +11,7 @@
 
 <!-- package readme: everything below this line is also the README on nuget.org, which shows Markdown only. -->
 
-> **Status: preview (`0.8`).** Events and jobs work with the **SQLite** and **PostgreSQL** stores, and devices sync their events with a server. See the [roadmap](https://pulsesharp.github.io/pulsesharp/concepts/vision#roadmap). The API may change before `1.0`.
+> **Status: preview (`0.9`).** Events and jobs work with the **SQLite** and **PostgreSQL** stores, and devices sync their events with a server. See the [roadmap](https://pulsesharp.github.io/pulsesharp/concepts/vision#roadmap). The API may change before `1.0`.
 
 ## What is PulseSharp?
 
@@ -65,14 +65,15 @@ PulseSharp runs as a hosted service, so it works in any app that uses the .NET G
 - Every event gets a time-ordered, globally unique id (UUIDv7) and records the node that emitted it.
 - **Several streams in parallel** per handler (`Advanced.MaxParallelStreams`, default 8), still in order within each stream.
 - **Fast delivery**: a handler saves its progress in groups (at most 100 events or 200 ms of progress is ever repeated after a crash), so a backlog is handled at many thousands of events per second on SQLite and PostgreSQL.
+- **Long histories**: a handler remembers its place, so a restart does not read old events again, and only a limited number of events waits in memory. A slow stream does not hold up the others.
 - **Healing**: a handler or job that hangs is stopped after `Advanced.HandlerTimeout` / `JobTimeout` and retried; after a crash, handlers are taken over within 10 seconds and running jobs within 30.
 - **`EmitAll`**: several events in one commit, all or none, in the order given, and much faster than emitting them one by one.
 - **`IPulseControl`**: list the cursors of every handler, **retry** or **skip** a failed event, retry every failed stream at once (`RetryFailed`), or **rewind** a handler to handle everything again.
 - **Handler classes** from dependency injection: `AddHandler<TEvent, THandler>()` and `AddJobHandler<TJob, THandler>()`, or inline with `On` and `OnJob`. All of them work with trimming and Native AOT.
 - **SQLite store**: `pulse.UseSqlite("app.db")` (package `PulseSharp.Sqlite`). Events, cursors and jobs survive a restart; your own `SqliteTransaction` saves data and events together.
-- **PostgreSQL store**: `pulse.UsePostgreSql(connectionString)` (package `PulseSharp.PostgreSql`, schema `pulsesharp` by default). Run several app instances on one database: each handler is delivered by one instance at a time, jobs are claimed with `SKIP LOCKED`, and `IPulseControl` works from any instance, and other instances hear about new work at once (`LISTEN/NOTIFY`).
+- **PostgreSQL store**: `pulse.UsePostgreSql(connectionString)` (package `PulseSharp.PostgreSql`, schema `pulsesharp` by default). Events of different streams are saved side by side, so one slow transaction does not hold up the others. Run several app instances on one database: each handler is delivered by one instance at a time, jobs are claimed with `SKIP LOCKED`, and `IPulseControl` works from any instance, and other instances hear about new work at once (`LISTEN/NOTIFY`).
 - **Jobs**: `Enqueue` now, `EnqueueIn` / `EnqueueAt` later, one handler per job type, retries with a growing delay, progress (`context.Report`), cancel (the handler's token), `Advanced.MaxParallelJobs` (default 4), finished jobs cleaned up after 7 days (`Advanced.KeepFinishedJobs`), and leases so a job left behind by a stopped app instance runs again. `IPulseControl` reads, lists, cancels and retries jobs.
-
+- **Metadata**: small facts next to an event or a job, such as the user or the shop: `EmitOptions.Metadata`, and `context.Metadata` in the handler.
 - **Device to cloud sync**: `pulse.UseSync(sync => …)` with the server address and key on the device (package `PulseSharp.Sync`), `pulse.UseSyncServer(server => server.AllowNode("till-1", key).PushStreams(node => [$"Sale-{node}-"]))` and `app.MapPulseSharpSync()` on the server (package `PulseSharp.Sync.Server`). The device works offline; when online it sends its own events and receives the server's. No duplicates, no echoes, resumable batches, and the server decides which streams each device may receive and which it may write.
 - **Testing**: `PulseSharp.Testing` for your test projects: give your code a `FakePulse`, then check `pulse.Emitted<SaleCompleted>()`, `pulse.NotEmitted<T>()`, `pulse.Enqueued(job)`; call handlers with `handler.Handle(event)`; run several handlers together with `PulseTestHost` and `WaitUntilIdle()`.
 
@@ -82,21 +83,21 @@ See [`samples/PosSync`](https://github.com/pulsesharp/pulsesharp/blob/main/sampl
 
 ## Performance
 
-The engine on the in-memory test store, one machine, BenchmarkDotNet short run ([`benchmarks/`](https://github.com/pulsesharp/pulsesharp/blob/main/benchmarks/PulseSharp.Benchmarks/EventBenchmarks.cs)):
+The first four rows use the in-memory test store, so they show the engine alone. One machine, BenchmarkDotNet short run, December 2026 ([`benchmarks/`](https://github.com/pulsesharp/pulsesharp/blob/main/benchmarks/PulseSharp.Benchmarks/EventBenchmarks.cs)):
 
 | Per event | Time | Allocated |
 |---|---|---|
-| Emit (no handlers) | ~0.5 µs | 542 B |
-| Emit + deliver to 1 handler | ~2.2 µs | 1.0 KB |
-| Emit + deliver to 3 handlers | ~5.6 µs | 1.9 KB |
-| Enqueue + run a job | ~21 µs | 4.5 KB |
-| Emit to a SQLite file (pooled, fully durable) | ~0.66 ms | 5.7 KB |
-| Emit to PostgreSQL (one round trip, local Docker) | ~2.0 ms | 6.2 KB |
+| Emit (no handlers) | ~1 µs | 741 B |
+| Emit + deliver to 1 handler | ~7 µs | 3.0 KB |
+| Emit + deliver to 3 handlers | ~11 µs | 7.8 KB |
+| Enqueue + run a job | ~62 µs | 6.5 KB |
+| Emit to a SQLite file (pooled, fully durable) | ~0.7 ms | 5.5 KB |
+| Emit to PostgreSQL (one round trip, local Docker) | ~2.3 ms | 13 KB |
 
 ## Why PulseSharp?
 
 - **Lightweight.** The contracts package has no dependencies. You add only the packages you use.
-- **Any database.** SQLite and PostgreSQL first. Other stores plug into a small contract.
+- **Your own database.** SQLite on a device, PostgreSQL on a server. No message broker and no extra server.
 - **Any app.** No ASP.NET Core in the core packages. It works with Native AOT.
 - **Device to cloud.** Events are saved on the device and keep working offline. They sync to the server when the device is back online.
 - **Honest guarantees.** Delivery is at-least-once, and every handler sees each stream in order. The docs say exactly what is guaranteed and what is not.
@@ -113,7 +114,6 @@ The engine on the in-memory test store, one machine, BenchmarkDotNet short run (
 | `PulseSharp.Sync.Server` | Device to cloud sync: the ASP.NET Core endpoint | Preview |
 | `PulseSharp.Testing` | Test helpers for your app: `FakePulse`, simple checks, an in-memory store, and a test host that waits until all work is done | Preview |
 | `PulseSharp.Monitor` | Optional web UI | Planned (after 1.0) |
-
 
 ## Learn more
 

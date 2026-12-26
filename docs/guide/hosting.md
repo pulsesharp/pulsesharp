@@ -74,6 +74,8 @@ public partial class App
 }
 ```
 
+You can call PulseSharp from the UI thread: `await pulse.Emit(...)` saves the event in the background, so the screen stays responsive, and your own code continues on the UI thread. Await each call when the order matters: two calls that are not awaited may be saved in any order.
+
 Handlers run on background threads. To update the UI from a handler, marshal to the UI thread (`Dispatcher.InvokeAsync` in WPF, `Dispatcher.UIThread.Post` in Avalonia).
 
 ::: tip Offline-first desktop apps

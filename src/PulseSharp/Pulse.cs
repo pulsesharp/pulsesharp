@@ -1,15 +1,15 @@
-using PulseSharp.Delivery;
-using PulseSharp.Naming;
+using PulseSharp.Helpers;
+using PulseSharp.Names;
 using PulseSharp.Stores;
 
 namespace PulseSharp;
 
 internal sealed class Pulse(
     IPulseStore store,
-    PulseNames names,
-    PulseJson json,
     WakeUpSignal signal,
-    PulseSharpSettings settings,
+    EventJobNames names,
+    Json json,
+    Settings settings,
     TimeProvider time
 ) : IPulse
 {
@@ -33,26 +33,28 @@ internal sealed class Pulse(
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(@event);
         ArgumentNullException.ThrowIfNull(options);
+        MetadataLimits.Require(options.Metadata, nameof(options));
 
-        var streamName = stream.Value();
-        if (string.IsNullOrWhiteSpace(streamName))
-        {
-            throw new ArgumentException("The stream name must not be empty.", nameof(stream));
-        }
-
+        var streamName = ValidNameOf(stream);
         var now = time.GetUtcNow();
+
         var newEvent = new NewEvent(
-            EventIds.NewVersion7(now),
+            Guid.CreateVersion7(now),
             streamName,
             names.Events.NameOf(@event.GetType()),
             json.Serialize(@event),
             settings.Node,
-            now
+            now,
+            MetadataJson.Write(options.Metadata)
         );
 
-        var stored = await store.Append(newEvent, options.ExpectedVersion, options.Transaction, cancellationToken).ConfigureAwait(false);
+        await UiThread.Leave();
+
+        var position = await store.Append([newEvent], options.ExpectedVersion, options.Transaction, cancellationToken);
+
         signal.Notify();
-        return new EmitResult(stored.EventId, stored.StreamPosition);
+
+        return new EmitResult(newEvent.EventId, position);
     }
 
     public Task<EmitResult> EmitAll(StreamName stream, IReadOnlyList<object> events, CancellationToken cancellationToken = default)
@@ -70,12 +72,9 @@ internal sealed class Pulse(
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(options);
+        MetadataLimits.Require(options.Metadata, nameof(options));
 
-        var streamName = stream.Value();
-        if (string.IsNullOrWhiteSpace(streamName))
-        {
-            throw new ArgumentException("The stream name must not be empty.", nameof(stream));
-        }
+        var streamName = ValidNameOf(stream);
 
         if (events.Count == 0)
         {
@@ -83,16 +82,31 @@ internal sealed class Pulse(
         }
 
         var now = time.GetUtcNow();
+        var metadata = MetadataJson.Write(options.Metadata);
         var newEvents = new List<NewEvent>(events.Count);
+
         for (var index = 0; index < events.Count; index++)
         {
             var @event = events[index] ?? throw new ArgumentException($"The event at position {index} is null.", nameof(events));
-            newEvents.Add(new NewEvent(EventIds.NewVersion7(now), streamName, names.Events.NameOf(@event.GetType()), json.Serialize(@event), settings.Node, now));
+
+            newEvents.Add(new NewEvent(
+                Guid.CreateVersion7(now),
+                streamName,
+                names.Events.NameOf(@event.GetType()),
+                json.Serialize(@event),
+                settings.Node,
+                now,
+                metadata
+            ));
         }
 
-        var stored = await store.AppendAll(newEvents, options.ExpectedVersion, options.Transaction, cancellationToken).ConfigureAwait(false);
+        await UiThread.Leave();
+
+        var position = await store.Append(newEvents, options.ExpectedVersion, options.Transaction, cancellationToken);
+
         signal.Notify();
-        return new EmitResult(stored[^1].EventId, stored[^1].StreamPosition);
+
+        return new EmitResult(newEvents[^1].EventId, position);
     }
 
     public Task<Guid> Enqueue<TJob>(TJob job, CancellationToken cancellationToken = default)
@@ -106,13 +120,51 @@ internal sealed class Pulse(
     {
         ArgumentNullException.ThrowIfNull(job);
         ArgumentNullException.ThrowIfNull(options);
+        MetadataLimits.Require(options.Metadata, nameof(options));
 
         var now = time.GetUtcNow();
         var runAt = options.RunAt is { } requested && requested > now ? requested : now;
-        var newJob = new NewJob(EventIds.NewVersion7(now), names.Jobs.NameOf(job.GetType()), json.Serialize(job), now, runAt);
 
-        var stored = await store.AddJob(newJob, options.Transaction, cancellationToken).ConfigureAwait(false);
+        var newJob = new NewJob(
+            Guid.CreateVersion7(now),
+            names.Jobs.NameOf(job.GetType()),
+            json.Serialize(job),
+            now,
+            runAt,
+            MetadataJson.Write(options.Metadata)
+        );
+
+        await UiThread.Leave();
+
+        await store.AddJob(newJob, options.Transaction, cancellationToken);
+
         signal.Notify();
-        return stored.JobId;
+
+        return newJob.JobId;
+    }
+
+    private static string ValidNameOf(StreamName stream)
+    {
+        var name = stream.Value();
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new ArgumentException("The stream name must not be empty.", nameof(stream));
+        }
+
+        if (name.Contains('\0'))
+        {
+            throw new ArgumentException("The stream name must not contain the character \\0.", nameof(stream));
+        }
+
+        if (name.Length > NameLimits.MaxStreamLength)
+        {
+            throw new ArgumentException(
+                $"The stream name has {name.Length} characters. At most {NameLimits.MaxStreamLength} are allowed.",
+                nameof(stream)
+            );
+        }
+
+        return name;
     }
 }

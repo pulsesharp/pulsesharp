@@ -13,22 +13,24 @@ public class SqliteBenchmarks
     public async Task Emit()
     {
         var file = Path.Combine(Path.GetTempPath(), $"pulsesharp-bench-{Guid.NewGuid():N}.db");
+
         try
         {
-            await using (var services = new ServiceCollection()
+            await using var services = new ServiceCollection()
                 .AddPulseSharp(pulse => pulse.UseSqlite($"Data Source={file}"))
-                .BuildServiceProvider())
+                .BuildServiceProvider();
+
+            var pulse = services.GetRequiredService<IPulse>();
+
+            for (var number = 0; number < EventCount; number++)
             {
-                var pulse = services.GetRequiredService<IPulse>();
-                for (var number = 0; number < EventCount; number++)
-                {
-                    await pulse.Emit(new BenchmarkStream(number % 10), new BenchmarkEvent(number));
-                }
+                await pulse.Emit(new BenchmarkStream(number % 10), new BenchmarkEvent(number));
             }
         }
         finally
         {
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+
             foreach (var suffix in new[] { "", "-wal", "-shm" })
             {
                 File.Delete(file + suffix);

@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using PulseSharp.Delivery;
+using PulseSharp.Helpers;
 using PulseSharp.Stores;
 
 namespace PulseSharp.Sync;
@@ -12,24 +12,25 @@ namespace PulseSharp.Sync;
 internal sealed class SyncService : BackgroundService, IPulseSync
 {
     private const int MaxWaitingCount = 100_000;
-
-    private static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan WaitToGatherABurst = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan MaxWaitAfterFailure = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan BurstDelay = TimeSpan.FromMilliseconds(100);
 
     private readonly SyncOptions _options;
     private readonly Func<string> _node;
-    private readonly ISyncStore _store;
+    private readonly IPulseStore _store;
     private readonly TimeProvider _time;
     private readonly WakeUpSignal _signal;
     private readonly ILogger _logger;
     private readonly HttpClient _http;
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly object _statusGate = new();
-    private volatile SyncStatus _status = new(false, null, null);
-    private string? _remote;
-    private int _failures;
 
-    public SyncService(SyncOptions options, Func<string> node, ISyncStore store, TimeProvider time, WakeUpSignal signal, ILogger logger)
+    private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private string? _serverNode;
+    private int _failuresInARow;
+
+    private readonly Lock _statusLock = new();
+    private volatile SyncStatus _status = new(false, null, null);
+
+    public SyncService(SyncOptions options, Func<string> node, IPulseStore store, TimeProvider time, WakeUpSignal signal, ILogger logger)
     {
         _options = options;
         _node = node;
@@ -39,6 +40,7 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         _logger = logger;
 
         var handler = options.HttpHandler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
+
         _http = new HttpClient(handler, disposeHandler: options.HttpHandler is null)
         {
             BaseAddress = WithTrailingSlash(options.Server!),
@@ -46,46 +48,49 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         };
     }
 
-    public SyncStatus Status
-    {
-        get
-        {
-            return _status;
-        }
-    }
+    public SyncStatus Status => _status;
 
     public event Action<SyncStatus>? StatusChanged;
 
+    private string AddressKey => $"address:{_options.Server}";
+
     public async Task<SyncStatus> SyncNow(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await UiThread.Leave();
+
+        await _syncLock.WaitAsync(cancellationToken);
+
         try
         {
-            await RunOnce(cancellationToken).ConfigureAwait(false);
+            await PushAndPull(cancellationToken);
+
             return _status;
         }
         finally
         {
-            _gate.Release();
+            _syncLock.Release();
         }
     }
 
     public override void Dispose()
     {
         _http.Dispose();
-        _gate.Dispose();
+        _syncLock.Dispose();
         base.Dispose();
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await UiThread.Leave();
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 var wakeUp = _signal.Next;
-                await SyncNow(stoppingToken).ConfigureAwait(false);
-                await WaitForNextSync(wakeUp, stoppingToken).ConfigureAwait(false);
+
+                await SyncNow(stoppingToken);
+                await WaitForNextSync(wakeUp, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -96,104 +101,107 @@ internal sealed class SyncService : BackgroundService, IPulseSync
 
     private async Task WaitForNextSync(Task wakeUp, CancellationToken stoppingToken)
     {
-        using var timeUp = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var timer = Task.Delay(NextWait(), _time, timeUp.Token);
+        using var stopTimer = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var timer = Task.Delay(TimeUntilNextSync(), _time, stopTimer.Token);
 
         while (true)
         {
-            if (await Task.WhenAny(timer, wakeUp).ConfigureAwait(false) == timer)
+            if (await Task.WhenAny(timer, wakeUp) == timer)
             {
                 stoppingToken.ThrowIfCancellationRequested();
+
                 return;
             }
 
             wakeUp = _signal.Next;
-            if (await SomethingIsWaitingToBeSent(stoppingToken).ConfigureAwait(false))
+
+            if (await HasEventsToSend(stoppingToken))
             {
-                await timeUp.CancelAsync().ConfigureAwait(false);
+                await Task.Delay(BurstDelay, _time, stoppingToken);
+                await stopTimer.CancelAsync();
+
                 return;
             }
         }
     }
 
-    private async Task<bool> SomethingIsWaitingToBeSent(CancellationToken cancellationToken)
+    private async Task<bool> HasEventsToSend(CancellationToken cancellationToken)
     {
-        var waiting = await CountWaiting(cancellationToken).ConfigureAwait(false);
+        var waiting = await CountWaitingEvents(cancellationToken);
+
         if (waiting is { } count)
         {
-            Set(current => current with { Waiting = count });
+            ChangeStatus(current => current with { Waiting = count });
         }
 
-        if (_failures > 0 || !_options.Push || waiting is not > 0)
-        {
-            return false;
-        }
-
-        await Task.Delay(WaitToGatherABurst, _time, cancellationToken).ConfigureAwait(false);
-        return true;
+        return _failuresInARow == 0 && _options.Push && waiting > 0;
     }
 
-    private async Task RunOnce(CancellationToken cancellationToken)
+    private async Task PushAndPull(CancellationToken cancellationToken)
     {
-        Exception? failure;
-        try
+        var failure = await TryPushAndPull(cancellationToken);
+
+        if (failure is null)
         {
-            var remote = _remote ??= await LoadRemote(cancellationToken).ConfigureAwait(false);
-            Exception? pushFailure = null;
-            if (_options.Push)
+            if (_failuresInARow > 0)
             {
-                pushFailure = await Attempt(() => PushAll(remote, cancellationToken), cancellationToken).ConfigureAwait(false);
+                Log.SyncRecovered(_logger, _options.Server!);
             }
 
-            Exception? pullFailure = null;
-            if (_options.Pull)
-            {
-                pullFailure = await Attempt(() => PullAll(remote, cancellationToken), cancellationToken).ConfigureAwait(false);
-            }
+            _failuresInARow = 0;
 
-            failure = pushFailure ?? pullFailure;
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            failure = exception;
-        }
+            await PublishStatus(new SyncStatus(true, _time.GetUtcNow(), null), cancellationToken);
 
-        if (failure is not null)
-        {
-            _failures++;
-            if (_failures == 1)
-            {
-                Log.SyncFailed(_logger, _options.Server!, failure.Message);
-            }
-
-            await Publish(_status with { Online = false, LastError = failure.Message }, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        if (_failures > 0)
+        _failuresInARow++;
+
+        if (_failuresInARow == 1)
         {
-            Log.SyncRecovered(_logger, _options.Server!);
+            Log.SyncFailed(_logger, _options.Server!, failure.Message);
         }
 
-        _failures = 0;
-        await Publish(new SyncStatus(true, _time.GetUtcNow(), null), cancellationToken).ConfigureAwait(false);
+        await PublishStatus(_status with { Online = false, LastError = failure.Message }, cancellationToken);
     }
 
-    private async Task Publish(SyncStatus status, CancellationToken cancellationToken)
+    private async Task<Exception?> TryPushAndPull(CancellationToken cancellationToken)
     {
-        var waiting = await CountWaiting(cancellationToken).ConfigureAwait(false);
-        Set(_ => status with { Waiting = waiting ?? status.Waiting });
+        try
+        {
+            var serverNode = _serverNode ??= await AskServerForItsNode(cancellationToken);
+
+            var pushFailure = _options.Push
+                ? await CatchFailure(() => PushAllEvents(serverNode, cancellationToken), cancellationToken)
+                : null;
+
+            var pullFailure = _options.Pull
+                ? await CatchFailure(() => PullAllEvents(serverNode, cancellationToken), cancellationToken)
+                : null;
+
+            return pushFailure ?? pullFailure;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return exception;
+        }
     }
 
-    /// <summary>
-    /// Applies the change to the status as it is now, so a count taken outside a sync cannot bring back an older status.
-    /// </summary>
-    private void Set(Func<SyncStatus, SyncStatus> change)
+    private async Task PublishStatus(SyncStatus status, CancellationToken cancellationToken)
+    {
+        var waiting = await CountWaitingEvents(cancellationToken);
+
+        ChangeStatus(_ => status with { Waiting = waiting ?? status.Waiting });
+    }
+
+    private void ChangeStatus(Func<SyncStatus, SyncStatus> change)
     {
         SyncStatus status;
-        lock (_statusGate)
+
+        lock (_statusLock)
         {
             status = change(_status);
+
             if (status == _status)
             {
                 return;
@@ -212,7 +220,7 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         }
     }
 
-    private async Task<int?> CountWaiting(CancellationToken cancellationToken)
+    private async Task<int?> CountWaitingEvents(CancellationToken cancellationToken)
     {
         if (!_options.Push)
         {
@@ -221,8 +229,9 @@ internal sealed class SyncService : BackgroundService, IPulseSync
 
         try
         {
-            var after = await _store.LoadSyncPosition(_remote ?? AddressKey, SyncDirection.Push, cancellationToken).ConfigureAwait(false);
-            return await _store.CountForSync(new SyncQuery(after, _node(), null, [], MaxWaitingCount), cancellationToken).ConfigureAwait(false);
+            var afterPosition = await _store.LoadSyncPosition(_serverNode ?? AddressKey, SyncDirection.Push, cancellationToken);
+
+            return await _store.CountForSync(new SyncQuery(afterPosition, _node(), null, [], MaxWaitingCount), cancellationToken);
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -230,19 +239,12 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         }
     }
 
-    private string AddressKey
-    {
-        get
-        {
-            return $"address:{_options.Server}";
-        }
-    }
-
-    private static async Task<Exception?> Attempt(Func<Task> step, CancellationToken cancellationToken)
+    private static async Task<Exception?> CatchFailure(Func<Task> action, CancellationToken cancellationToken)
     {
         try
         {
-            await step().ConfigureAwait(false);
+            await action();
+
             return null;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
@@ -251,10 +253,10 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         }
     }
 
-    private async Task<string> LoadRemote(CancellationToken cancellationToken)
+    private async Task<string> AskServerForItsNode(CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, "info");
-        var info = await Send(request, WireJson.Default.ServerInfo, cancellationToken).ConfigureAwait(false);
+        var info = await Send(request, SyncJson.Default.ServerInfo, cancellationToken);
 
         if (info.Protocol != SyncProtocol.Version)
         {
@@ -273,61 +275,28 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         return info.Node;
     }
 
-    private async Task PushAll(string remote, CancellationToken cancellationToken)
+    private async Task PushAllEvents(string serverNode, CancellationToken cancellationToken)
     {
         var node = _node();
+
         while (true)
         {
-            var after = await _store.LoadSyncPosition(remote, SyncDirection.Push, cancellationToken).ConfigureAwait(false);
-            var events = await _store
-                .ReadForSync(new SyncQuery(after, node, null, [], _options.BatchSize), cancellationToken)
-                .ConfigureAwait(false);
-            if (events.Count == 0)
-            {
-                return;
-            }
+            var afterPosition = await _store.LoadSyncPosition(serverNode, SyncDirection.Push, cancellationToken);
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, "push")
-            {
-                Content = JsonContent.Create(new PushRequest(events.Select(WireEvent.From).ToList()), WireJson.Default.PushRequest)
-            };
-            var response = await Send(request, WireJson.Default.PushResponse, cancellationToken).ConfigureAwait(false);
-            if (response.Refused > 0)
-            {
-                Log.SyncRefused(_logger, _options.Server!, response.Refused);
-            }
-
-            await _store.SaveSyncPosition(remote, SyncDirection.Push, events[^1].GlobalPosition, cancellationToken).ConfigureAwait(false);
-            await _store.SaveSyncPosition(AddressKey, SyncDirection.Push, events[^1].GlobalPosition, cancellationToken).ConfigureAwait(false);
-
-            if (events.Count < _options.BatchSize)
-            {
-                return;
-            }
-        }
-    }
-
-    private async Task PullAll(string remote, CancellationToken cancellationToken)
-    {
-        while (true)
-        {
-            var after = await _store.LoadSyncPosition(remote, SyncDirection.Pull, cancellationToken).ConfigureAwait(false);
-            using var request = new HttpRequestMessage(HttpMethod.Get, PullAddress(after));
-            var page = await Send(request, WireJson.Default.PullResponse, cancellationToken).ConfigureAwait(false);
+            var page = await _store
+                .ReadForSync(new SyncQuery(afterPosition, node, null, [], _options.BatchSize), cancellationToken);
 
             if (page.Events.Count > 0)
             {
-                var events = page.Events.Select(wire => wire.ToNewEvent()).ToList();
-                await _store.AppendReplicated(events, cancellationToken).ConfigureAwait(false);
-                _signal.Notify();
+                await PushEvents(page.Events, cancellationToken);
             }
 
-            if (page.Next <= after)
+            if (page.ReadTo > afterPosition)
             {
-                return;
+                await _store.SaveSyncPosition(serverNode, SyncDirection.Push, page.ReadTo, cancellationToken);
+                await _store.SaveSyncPosition(AddressKey, SyncDirection.Push, page.ReadTo, cancellationToken);
             }
 
-            await _store.SaveSyncPosition(remote, SyncDirection.Pull, page.Next, cancellationToken).ConfigureAwait(false);
             if (!page.HasMore)
             {
                 return;
@@ -335,10 +304,54 @@ internal sealed class SyncService : BackgroundService, IPulseSync
         }
     }
 
-    private string PullAddress(long after)
+    private async Task PushEvents(IReadOnlyList<StoredEvent> events, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "push");
+        request.Content = JsonContent.Create(new PushRequest(events.Select(SyncEvent.From).ToList()), SyncJson.Default.PushRequest);
+
+        var response = await Send(request, SyncJson.Default.PushResponse, cancellationToken);
+
+        if (response.Refused > 0)
+        {
+            Log.SyncRefused(_logger, _options.Server!, response.Refused);
+        }
+    }
+
+    private async Task PullAllEvents(string serverNode, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var afterPosition = await _store.LoadSyncPosition(serverNode, SyncDirection.Pull, cancellationToken);
+            using var request = new HttpRequestMessage(HttpMethod.Get, PullAddress(afterPosition));
+            var page = await Send(request, SyncJson.Default.PullResponse, cancellationToken);
+
+            if (page.Events.Count > 0)
+            {
+                var events = page.Events.Select(syncEvent => syncEvent.ToNewEvent()).ToList();
+
+                await _store.AppendReplicated(events, cancellationToken);
+
+                _signal.Notify();
+            }
+
+            if (page.Next <= afterPosition)
+            {
+                return;
+            }
+
+            await _store.SaveSyncPosition(serverNode, SyncDirection.Pull, page.Next, cancellationToken);
+
+            if (!page.HasMore)
+            {
+                return;
+            }
+        }
+    }
+
+    private string PullAddress(long afterPosition)
     {
         var address = new StringBuilder("pull?after=")
-            .Append(after.ToString(CultureInfo.InvariantCulture))
+            .Append(afterPosition.ToString(CultureInfo.InvariantCulture))
             .Append("&max=")
             .Append(_options.BatchSize.ToString(CultureInfo.InvariantCulture));
 
@@ -354,6 +367,7 @@ internal sealed class SyncService : BackgroundService, IPulseSync
     {
         request.Headers.Add(SyncProtocol.ProtocolHeader, SyncProtocol.Version.ToString(CultureInfo.InvariantCulture));
         request.Headers.Add(SyncProtocol.NodeHeader, _node());
+
         if (!string.IsNullOrEmpty(_options.ApiKey))
         {
             request.Headers.Add(SyncProtocol.KeyHeader, _options.ApiKey);
@@ -361,13 +375,15 @@ internal sealed class SyncService : BackgroundService, IPulseSync
 
         if (_options.Authorize is not null)
         {
-            await _options.Authorize(request, cancellationToken).ConfigureAwait(false);
+            await _options.Authorize(request, cancellationToken);
         }
 
-        using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await _http.SendAsync(request, cancellationToken);
+
         if (!response.IsSuccessStatusCode)
         {
-            var reason = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var reason = await response.Content.ReadAsStringAsync(cancellationToken);
+
             throw new HttpRequestException(
                 $"The server refused the request ({(int)response.StatusCode} {response.ReasonPhrase}). {reason}".TrimEnd(),
                 null,
@@ -375,25 +391,27 @@ internal sealed class SyncService : BackgroundService, IPulseSync
             );
         }
 
-        return await response.Content.ReadFromJsonAsync(type, cancellationToken).ConfigureAwait(false)
+        return await response.Content.ReadFromJsonAsync(type, cancellationToken)
             ?? throw new InvalidOperationException("The server sent an empty answer.");
     }
 
-    private TimeSpan NextWait()
+    private TimeSpan TimeUntilNextSync()
     {
-        if (_failures == 0)
+        if (_failuresInARow == 0)
         {
             return _options.Interval;
         }
 
-        var longest = _options.Interval > MaxBackoff ? _options.Interval : MaxBackoff;
-        var backoff = _options.Interval * Math.Pow(2, Math.Min(_failures, 10));
-        return backoff < longest ? backoff : longest;
+        var longestWait = _options.Interval > MaxWaitAfterFailure ? _options.Interval : MaxWaitAfterFailure;
+        var wait = _options.Interval * Math.Pow(2, Math.Min(_failuresInARow, 10));
+
+        return wait < longestWait ? wait : longestWait;
     }
 
     private static Uri WithTrailingSlash(Uri server)
     {
         var text = server.ToString();
+
         return text.EndsWith('/') ? server : new Uri(text + "/");
     }
 }

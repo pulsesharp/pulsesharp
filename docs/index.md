@@ -32,7 +32,7 @@ features:
     details: Enqueue work now or later. Retries, progress reports, cancellation and leases that recover jobs from a stopped app instance.
   - icon: 🎛️
     title: Full control
-    details: See every handler's cursor and every job. Retry, skip, rewind, cancel - from code or, soon, from the Monitor UI.
+    details: See every handler's cursor and every job. Retry, skip, rewind, cancel - from code, and later from the Monitor UI.
   - icon: 🖥️
     title: Any app
     details: Desktop, web, worker or console - anything that uses the .NET Generic Host. No ASP.NET Core in the core packages. Native AOT friendly.

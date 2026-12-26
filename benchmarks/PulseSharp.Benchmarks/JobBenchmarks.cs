@@ -19,9 +19,11 @@ public class JobBenchmarks
 
         var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
+
         builder.Services.AddPulseSharp(pulse =>
         {
             pulse.UseInMemory();
+
             pulse.OnJob<BenchmarkJob>((_, _, _) =>
             {
                 if (Interlocked.Increment(ref finished) == JobCount)
@@ -35,6 +37,7 @@ public class JobBenchmarks
 
         using var host = builder.Build();
         await host.StartAsync();
+
         var pulse = host.Services.GetRequiredService<IPulse>();
 
         for (var number = 0; number < JobCount; number++)
@@ -43,6 +46,7 @@ public class JobBenchmarks
         }
 
         await allFinished.Task.WaitAsync(TimeSpan.FromSeconds(60));
+
         await host.StopAsync();
     }
 }

@@ -88,7 +88,7 @@ Each stream should be written by one node, so the order of its events is never i
 
 - **Who a device is.** Every request needs a known key (or a signed-in user, see below).
 - **That events come from that device.** The server refuses a request with an event that claims to come from another node.
-- **Which streams a device writes.** An event for a stream the device may not write is refused. The server saves the device's other events as usual, logs a warning that names the device and a stream, and answers with the number of refused events. The device logs a warning too, and does not send the refused events again, so one wrong event can never block the ones behind it. The refused events stay in the device's own database.
+- **Which streams a device writes.** An event for a stream the device may not write, with a name that is [too long](/guide/events), or with the character `\0` in it, is refused. The server saves the device's other events as usual, logs a warning that names the device and a stream, and answers with the number of refused events. The device logs a warning too, and does not send the refused events again, so one wrong event can never block the ones behind it. The refused events stay in the device's own database.
 
 Events from devices are still *input*. When a handler on the server acts on them, treat them like any other input from outside: check the values, and when it matters where an event came from, check `EventContext.Origin`:
 
@@ -179,6 +179,21 @@ pulse.UseSyncServer(server =>
 
 A device that asks for a stream it may not receive is refused, and its status shows why.
 
+## Metadata from a device
+
+A device can write anything into the [metadata](/guide/events#metadata) of its events, also the name of another shop. So the server does **not** save metadata from devices, and logs a warning the first time it leaves some out. Say what to save instead, from what the server itself knows about the device:
+
+```csharp
+pulse.UseSyncServer(server => server
+    .AllowNode("till-1", tillOneKey)
+    .PushStreams(node => [$"Sale-{node}-"])
+    .PushMetadata((node, sent) => new Dictionary<string, string> { ["shop"] = ShopOf(node) }));
+```
+
+`node` is the device that signed in, and `sent` is the metadata it sent with the event. What you return is saved, and nothing else. Return `null` to save none, or `sent` only when you trust every device.
+
+In the other direction, a device does get the metadata of the events it receives. Don't put anything in there that a device may not see.
+
 ## Device options
 
 | Option | Default | Meaning |
@@ -192,7 +207,6 @@ A device that asks for a stream it may not receive is refused, and its status sh
 | `BatchSize` | 200 | Events per request; larger backlogs are sent in several requests |
 | `Authorize` | none | Changes each request before it is sent, for example to add a bearer token |
 | `HttpHandler` | none | The HTTP handler to use, for example with a proxy or client certificate |
-
 
 ## Signing devices in another way
 

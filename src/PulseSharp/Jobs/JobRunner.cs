@@ -1,5 +1,5 @@
 using Microsoft.Extensions.Logging;
-using PulseSharp.Delivery;
+using PulseSharp.Helpers;
 using PulseSharp.Stores;
 
 namespace PulseSharp.Jobs;
@@ -7,19 +7,23 @@ namespace PulseSharp.Jobs;
 internal sealed class JobRunner(
     IPulseStore store,
     WakeUpSignal signal,
-    PulseSharpSettings settings,
+    string workerId,
+    Settings settings,
     IServiceProvider services,
     TimeProvider time,
     ILogger logger
 )
 {
-    private readonly string _workerId = $"{settings.Node}:{Guid.NewGuid():N}";
-    private readonly IReadOnlySet<string> _jobNames = settings.Jobs.Keys.ToHashSet(StringComparer.Ordinal);
-    private static readonly TimeSpan CleanUpEvery = TimeSpan.FromHours(1);
     private const int CleanUpBatchSize = 1000;
+    private static readonly TimeSpan CleanUpEvery = TimeSpan.FromHours(1);
+    private static readonly TimeSpan WaitForJobTakenByAnother = TimeSpan.FromMilliseconds(100);
 
-    private readonly HashSet<Task> _running = [];
-    private DateTimeOffset _nextCleanUp = DateTimeOffset.MinValue;
+    private readonly IReadOnlySet<string> _jobNames = settings.Jobs.Keys.ToHashSet(StringComparer.Ordinal);
+
+    private readonly HashSet<Task> _runningJobs = [];
+    private DateTimeOffset? _nextJobAt;
+    private DateTimeOffset _nextCleanUpAt = DateTimeOffset.MinValue;
+    private int _databaseFailures;
 
     public async Task Run(CancellationToken stoppingToken)
     {
@@ -30,52 +34,58 @@ internal sealed class JobRunner(
             while (!stoppingToken.IsCancellationRequested)
             {
                 var wakeUp = signal.Next;
-                await StartDueJobs(stoppingToken).ConfigureAwait(false);
-                await CleanUpFinishedJobs(stoppingToken).ConfigureAwait(false);
-                await WaitForWork(wakeUp, stoppingToken).ConfigureAwait(false);
+
+                await StartDueJobs(stoppingToken);
+                await CleanUpFinishedJobs(stoppingToken);
+                await WaitForWork(wakeUp, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            await Task.WhenAll(_running).ConfigureAwait(false);
+            await Task.WhenAll(_runningJobs);
         }
     }
 
     private async Task StartDueJobs(CancellationToken stoppingToken)
     {
-        _running.RemoveWhere(task => task.IsCompleted);
+        _runningJobs.RemoveWhere(task => task.IsCompleted);
+        _nextJobAt = null;
 
-        while (_running.Count < settings.MaxParallelJobs)
+        while (_runningJobs.Count < settings.MaxParallelJobs)
         {
-            var job = await TryClaimNextJob(stoppingToken).ConfigureAwait(false);
+            var job = await TryClaimNextJob(stoppingToken);
+
             if (job is null)
             {
                 return;
             }
 
-            _running.Add(RunJob(job, stoppingToken));
+            _runningJobs.Add(RunJob(job, stoppingToken));
         }
     }
 
     private async Task CleanUpFinishedJobs(CancellationToken stoppingToken)
     {
         var now = time.GetUtcNow();
-        if (settings.KeepFinishedJobs is not { } keep || now < _nextCleanUp)
+
+        if (settings.KeepFinishedJobs is not { } keep || now < _nextCleanUpAt)
         {
             return;
         }
 
-        _nextCleanUp = now + (keep < CleanUpEvery ? keep : CleanUpEvery);
+        _nextCleanUpAt = now + (keep < CleanUpEvery ? keep : CleanUpEvery);
+
         try
         {
             var deleted = 0;
-            int batch;
+            int deletedInBatch;
+
             do
             {
-                batch = await store.DeleteFinishedJobs(now - keep, CleanUpBatchSize, stoppingToken).ConfigureAwait(false);
-                deleted += batch;
+                deletedInBatch = await store.DeleteFinishedJobs(now - keep, CleanUpBatchSize, stoppingToken);
+                deleted += deletedInBatch;
             }
-            while (batch == CleanUpBatchSize);
+            while (deletedInBatch == CleanUpBatchSize);
 
             if (deleted > 0)
             {
@@ -96,9 +106,17 @@ internal sealed class JobRunner(
     {
         try
         {
-            return await store
-                .ClaimNextJob(_jobNames, _workerId, time.GetUtcNow(), settings.JobLease, stoppingToken)
-                .ConfigureAwait(false);
+            var job = await store
+                .ClaimNextJob(_jobNames, workerId, time.GetUtcNow(), settings.JobLease, stoppingToken);
+
+            if (job is null && store is IListeningStore listeningStore)
+            {
+                _nextJobAt = await listeningStore.FindNextJobTime(_jobNames, stoppingToken);
+            }
+
+            _databaseFailures = 0;
+
+            return job;
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -107,6 +125,8 @@ internal sealed class JobRunner(
         catch (Exception exception)
         {
             Log.JobRunnerError(logger, exception);
+            _databaseFailures++;
+
             return null;
         }
     }
@@ -117,7 +137,7 @@ internal sealed class JobRunner(
 
         try
         {
-            await ExecuteJob(job, stoppingToken).ConfigureAwait(false);
+            await ExecuteJob(job, stoppingToken);
         }
         catch (Exception exception)
         {
@@ -128,12 +148,13 @@ internal sealed class JobRunner(
     private async Task ExecuteJob(StoredJob job, CancellationToken stoppingToken)
     {
         using var jobCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        using var heartbeatStop = new CancellationTokenSource();
-        var heartbeat = KeepLease(job.JobId, jobCancellation, heartbeatStop.Token);
+        using var stopRenewing = new CancellationTokenSource();
+        var renewing = KeepLeaseWhileRunning(job.JobId, jobCancellation, stopRenewing.Token);
 
         try
         {
-            var context = new RunningJobContext(job, store, _workerId);
+            var context = new RunningJobContext(job, store, workerId);
+
             await TimeLimit
                 .Run(
                     token => settings.Jobs[job.JobName].Invoke(services, job.Data, context, token),
@@ -143,74 +164,124 @@ internal sealed class JobRunner(
                     "Advanced.JobTimeout",
                     time,
                     jobCancellation.Token
-                )
-                .ConfigureAwait(false);
-            await store.CompleteJob(job.JobId, _workerId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+                );
+
+            await store.CompleteJob(job.JobId, workerId, time.GetUtcNow(), CancellationToken.None);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            await store.ReleaseJob(job.JobId, _workerId, CancellationToken.None).ConfigureAwait(false);
+            await store.ReleaseJob(job.JobId, workerId, CancellationToken.None);
         }
         catch (OperationCanceledException) when (jobCancellation.IsCancellationRequested)
         {
-            await store.CancelRunningJob(job.JobId, _workerId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+            await store.CancelRunningJob(job.JobId, workerId, time.GetUtcNow(), CancellationToken.None);
         }
         catch (Exception exception)
         {
-            await RecordFailure(job, exception).ConfigureAwait(false);
+            await RecordFailure(job, exception);
         }
         finally
         {
-            await heartbeatStop.CancelAsync().ConfigureAwait(false);
-            await heartbeat.ConfigureAwait(false);
+            await stopRenewing.CancelAsync();
+            await renewing;
         }
     }
 
-    private async Task KeepLease(Guid jobId, CancellationTokenSource jobCancellation, CancellationToken stop)
+    private async Task KeepLeaseWhileRunning(Guid jobId, CancellationTokenSource jobCancellation, CancellationToken stopRenewing)
     {
         try
         {
-            while (!stop.IsCancellationRequested)
+            while (!stopRenewing.IsCancellationRequested)
             {
-                await Task.Delay(settings.PollInterval, time, stop).ConfigureAwait(false);
+                await Task.Delay(settings.PollInterval, time, stopRenewing);
+
                 var leaseUntil = time.GetUtcNow() + settings.JobLease;
-                var lease = await store.RenewLease(jobId, _workerId, leaseUntil, stop).ConfigureAwait(false);
+                var lease = await store.RenewLease(jobId, workerId, leaseUntil, stopRenewing);
+
                 if (lease.CancelRequested || !lease.Held)
                 {
-                    await jobCancellation.CancelAsync().ConfigureAwait(false);
+                    await jobCancellation.CancelAsync();
+
                     return;
                 }
             }
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        catch (OperationCanceledException) when (stopRenewing.IsCancellationRequested)
         {
-            return;
         }
     }
 
     private async Task RecordFailure(StoredJob job, Exception failure)
     {
         var now = time.GetUtcNow();
+        var error = ZeroCharacter.MakeVisible(failure.ToString());
+
         if (job.Attempts >= settings.MaxAttempts)
         {
             Log.JobFailed(logger, failure, job.JobName, job.JobId, job.Attempts);
-            await store.FailJobAttempt(job.JobId, _workerId, failure.ToString(), null, now, CancellationToken.None).ConfigureAwait(false);
+
+            await store.FailJobAttempt(job.JobId, workerId, error, null, now, CancellationToken.None);
+
             return;
         }
 
         var retryAt = now + settings.RetryDelayFor(job.Attempts);
+
         Log.JobWillRetry(logger, failure, job.JobName, job.JobId, job.Attempts, settings.MaxAttempts, retryAt);
-        await store.FailJobAttempt(job.JobId, _workerId, failure.ToString(), retryAt, now, CancellationToken.None).ConfigureAwait(false);
+
+        await store.FailJobAttempt(job.JobId, workerId, error, retryAt, now, CancellationToken.None);
     }
 
     private async Task WaitForWork(Task wakeUp, CancellationToken stoppingToken)
     {
-        using var delayCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var delay = Task.Delay(settings.PollInterval, time, delayCancellation.Token);
-        var slotFreed = _running.Count > 0 ? Task.WhenAny(_running) : Task.Delay(Timeout.Infinite, delayCancellation.Token);
+        using var stopWaiting = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var timeUp = Task.Delay(TimeUntilNextCheck(), time, stopWaiting.Token);
 
-        await Task.WhenAny(wakeUp, delay, slotFreed).ConfigureAwait(false);
-        await delayCancellation.CancelAsync().ConfigureAwait(false);
+        await Task.WhenAny([.. _runningJobs, wakeUp, timeUp]);
+        await stopWaiting.CancelAsync();
+
         stoppingToken.ThrowIfCancellationRequested();
+    }
+
+    private TimeSpan TimeUntilNextCheck()
+    {
+        if (_databaseFailures > 0 || store is not IListeningStore)
+        {
+            return settings.WaitAfter(_databaseFailures);
+        }
+
+        var now = time.GetUtcNow();
+        var next = now + Settings.LongestWait;
+
+        if (settings.KeepFinishedJobs is not null && _nextCleanUpAt < next)
+        {
+            next = _nextCleanUpAt;
+        }
+
+        if (_nextJobAt < next)
+        {
+            next = _nextJobAt.Value;
+        }
+
+        return next > now ? next - now : WaitForJobTakenByAnother;
+    }
+
+    private sealed class RunningJobContext(StoredJob job, IPulseStore store, string workerId) : JobContext
+    {
+        public override Guid JobId => job.JobId;
+
+        public override string JobName => job.JobName;
+
+        public override IReadOnlyDictionary<string, string> Metadata { get; } = MetadataJson.Read(job.Metadata);
+
+        public override int Attempt => job.Attempts;
+
+        public override Task Report(int done, int total, CancellationToken cancellationToken = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(done);
+            ArgumentOutOfRangeException.ThrowIfNegative(total);
+
+            return store.SaveProgress(job.JobId, workerId, done, total, cancellationToken);
+        }
     }
 }

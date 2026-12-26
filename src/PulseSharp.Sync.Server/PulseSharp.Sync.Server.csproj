@@ -17,6 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\PulseSharp.Sync\SyncProtocol.cs" Link="SyncProtocol.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="PulseSharp.Tests" />
   </ItemGroup>
 

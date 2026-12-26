@@ -31,18 +31,20 @@ They work together: a handler can enqueue a job.
                           │
                           ▼
  for each handler:
-   1. read new events of the types it handles
-   2. group them by stream; skip streams that are retrying or failed
-   3. hold the handler's lease (one instance runs a handler at a time)
+   1. hold the handler's lease (one instance runs a handler at a time)
+   2. read new events of the types it handles, from the handler's saved position
+   3. group them by stream; skip streams that are retrying or failed
    4. call the handler (with a time limit), then move the cursor
-   5. save the cursors of many streams together, in groups
+   5. save the position and the cursors of many streams together, in groups
    6. on error: retry with backoff, then mark the cursor failed
 ```
 
 - **The timer always runs.** Notifications only make delivery faster, so delivery never depends on a notification arriving.
 - **Order:** within one stream, events reach each handler in order, one at a time. Different streams are handled in parallel.
-- **Isolation:** a failing event stops only its own stream, and only for that one handler.
+- **Isolation:** a failing event stops only its own stream, and only for that one handler. A slow stream, or one with a long backlog, does not hold up the others.
+- **Long histories:** a handler saves one position for the whole log, so a restart reads on from there and never reads the history again. Only a limited number of events waits in memory. A stream that falls far behind is marked as catching up and read on its own.
 - **Several instances:** a lease on each handler makes sure two servers never run the same handler at once. A lease expires if its owner dies (after 10 poll intervals), and another instance or the restarted app takes over.
+- **Outages:** while a database can't be reached, the wait between two tries doubles, up to 30 seconds.
 - **Healing:** a handler or job that hangs is cancelled and abandoned after its time limit, and the attempt counts as failed and is retried.
 - **Guarantee:** delivery is **at-least-once**. In normal running a handler sees each event once. After a crash at the wrong moment, it can see the same event again, so handlers should be safe to repeat.
 
@@ -74,14 +76,14 @@ The engine contains all the logic. A store only saves and reads. A store impleme
 
 | Part | Responsibility |
 |---|---|
-| Events | Emit one event or a group of events in one commit (with an expected-version check and an optional `DbTransaction`); read after a position, filtered by type; read one stream |
-| Cursors | Load and save cursors, one or many in one commit; record failures; list status |
+| Events | Save one event or a group of events of one stream in one commit (with an expected-version check and an optional `DbTransaction`); read after a position, filtered by type; read one stream |
+| Progress | Save a handler's position and cursors in one commit, only while it holds the lease; load the cursors of some streams; find cursors by state, in pages; retry and reset |
 | Leases | Acquire, renew and release a lease with an expiry |
 | Jobs | Enqueue; claim the next due job; progress; finish, fail or reschedule; cancel flag |
-| Wake-up *(optional, `INotifyingStore`)* | Tell other instances about new data at once. The PostgreSQL store uses `LISTEN/NOTIFY`. Without it, the timer is used. |
+| Wake-up *(PostgreSQL only)* | Tell other instances about new data at once, with `LISTEN/NOTIFY`. The other stores use the timer. |
 | Schema | Create and upgrade its own tables, safely when several instances start at once |
 
-A shared **conformance test suite** runs against every official store, so they all behave the same way. It is not published yet; a later version will offer it to community stores.
+One shared **test suite** runs against every store, so they all behave the same way. The store contract is internal: an app chooses a store, and never calls it.
 
 ### Transactional outbox
 
@@ -109,7 +111,7 @@ await tx.CommitAsync(ct);
 | `PulseSharp.Testing` | `PulseSharp` and `Microsoft.Extensions.DependencyInjection`. Works with any test framework |
 | `PulseSharp.Monitor` *(planned)* | ASP.NET Core |
 
-The target framework is .NET 8 or later. Reflection is never required: explicit registration always works, so trimming and Native AOT are supported.
+PulseSharp needs .NET 10 or later. Reflection is never required: explicit registration always works, so trimming and Native AOT are supported.
 
 ## Observability
 

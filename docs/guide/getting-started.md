@@ -4,7 +4,7 @@ In five minutes you will save events, react to them, and run a background job - 
 
 ## 1. Create the app
 
-You need the [.NET 8 SDK](https://dotnet.microsoft.com/download) or later.
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) or later.
 
 ```bash
 dotnet new console -n PulseDemo

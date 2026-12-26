@@ -3,10 +3,6 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using PulseSharp;
 
-// A small app built on an older, published PulseSharp (see the .csproj). The upgrade tests run it to make a database the
-// way that version does, then open the database with the current code. It leaves behind: three sales the "recorder"
-// handler has handled, a "printer" handler stopped on the first sale, and an import job that has not run yet.
-// Arguments: sqlite <connection string>, or postgres <connection string> <schema>.
 var builder = Host.CreateApplicationBuilder();
 builder.Logging.ClearProviders();
 builder.Services.AddPulseSharp(pulse =>
@@ -42,8 +38,9 @@ var deadline = DateTimeOffset.UtcNow.AddSeconds(30);
 while (true)
 {
     var cursors = await control.GetCursors();
-    if (cursors.Any(cursor => cursor.HandlerName == "recorder" && cursor.Position == 3)
-        && cursors.Any(cursor => cursor.HandlerName == "printer" && cursor.State == CursorState.Failed))
+
+    if (cursors.Any(cursor => cursor is { HandlerName: "recorder", Position: 3 })
+        && cursors.Any(cursor => cursor is { HandlerName: "printer", State: CursorState.Failed }))
     {
         break;
     }
@@ -51,6 +48,7 @@ while (true)
     if (DateTimeOffset.UtcNow > deadline)
     {
         Console.WriteLine("timed out");
+
         return 1;
     }
 

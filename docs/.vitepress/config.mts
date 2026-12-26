@@ -74,6 +74,7 @@ export default defineConfig({
           text: 'Concepts',
           items: [
             { text: 'Delivery guarantees', link: '/concepts/delivery' },
+            { text: 'How PulseSharp is tested', link: '/concepts/tested' },
             { text: 'Architecture', link: '/concepts/architecture' },
             { text: 'Vision and roadmap', link: '/concepts/vision' }
           ]

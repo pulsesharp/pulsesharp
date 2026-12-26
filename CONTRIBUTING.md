@@ -21,13 +21,28 @@ dotnet test
 The build enforces the style in [`.editorconfig`](.editorconfig). The main rules are:
 
 - Braces on every `if`, `else`, `for`, `foreach`, `while` and `using`.
-- Block bodies for methods and properties, not `=>`.
-- Clear names instead of comments. Public APIs get XML documentation.
+- Block bodies for methods, not `=>`. A property that only returns a value uses `=>`.
+- Clear names instead of comments. Only the public API has comments: one short sentence each, in simple words.
+- Values in SQL are `$1`, `$2`, each with its type. No `AddWithValue`.
 - Keep it light: no new package dependency without discussing it in an issue first.
+
+## Where things are
+
+| Folder in `src/PulseSharp` | What is in it |
+|---|---|
+| `Setup` | `AddPulseSharp`, the settings, and what starts with the app |
+| `Handlers` | Reads events, runs the handlers and saves how far they are |
+| `Jobs` | Runs the jobs |
+| `Control` | Retry, skip, rewind and cancel |
+| `Stores` | What a store must be able to do. The stores themselves are in `src/PulseSharp.Sqlite` and `src/PulseSharp.PostgreSql` |
+| `Names` | The names of events, jobs and handlers |
+| `Helpers` | JSON, time limits, the log and the UI thread |
+
+The tests are in folders with the same subjects.
 
 ## Commits and pull requests
 
-- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`, `test:`, `build:`, `ci:`, `chore:`.
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `build:`, `ci:`, `chore:`.
 - One topic per pull request. Pull requests are squash-merged.
 - The build and all tests must pass.
 

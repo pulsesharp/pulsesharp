@@ -79,6 +79,14 @@ Enqueued:
   SendReceipt { Number = 7 }
 ```
 
+To check [metadata](/guide/events#metadata), look at the options of what was recorded. To give a handler some, pass it to `Handle`:
+
+```csharp
+Assert.Equal("anna", pulse.Events.Single().Options.Metadata!["user"]);
+
+await handler.Handle(new SaleCompleted(7, 20m), metadata: new Dictionary<string, string> { ["user"] = "anna" });
+```
+
 ## Your own checks
 
 The checks are extension methods on `IRecordedPulse`, which has two lists: `Events` and `Jobs`. Add your own the same way:

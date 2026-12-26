@@ -1,10 +1,11 @@
-using PulseSharp.Delivery;
+using PulseSharp.Handlers;
+using PulseSharp.Helpers;
 using PulseSharp.Stores;
 
-namespace PulseSharp.Control;
+namespace PulseSharp;
 
 internal sealed class PulseControl(
-    PulseSharpSettings settings,
+    Settings settings,
     IPulseStore store,
     WakeUpSignal signal,
     TimeProvider time
@@ -14,135 +15,174 @@ internal sealed class PulseControl(
 
     public async Task<JobInfo?> GetJob(Guid jobId, CancellationToken cancellationToken = default)
     {
-        var job = await store.GetJob(jobId, cancellationToken).ConfigureAwait(false);
+        await UiThread.Leave();
+
+        var job = await store.GetJob(jobId, cancellationToken);
+
         return job?.ToJobInfo();
     }
 
     public async Task<IReadOnlyList<JobInfo>> GetJobs(JobState? state = null, int limit = 100, CancellationToken cancellationToken = default)
     {
+        await UiThread.Leave();
+
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        var jobs = await store.GetJobs(state, limit, cancellationToken).ConfigureAwait(false);
+
+        var jobs = await store.GetJobs(state, limit, cancellationToken);
+
         return jobs.Select(job => job.ToJobInfo()).ToList();
     }
 
-    public Task<bool> CancelJob(Guid jobId, CancellationToken cancellationToken = default)
+    public async Task<bool> CancelJob(Guid jobId, CancellationToken cancellationToken = default)
     {
-        return store.RequestCancel(jobId, time.GetUtcNow(), cancellationToken);
+        await UiThread.Leave();
+
+        return await store.RequestCancel(jobId, time.GetUtcNow(), cancellationToken);
     }
 
     public async Task<bool> RetryJob(Guid jobId, CancellationToken cancellationToken = default)
     {
-        var willRun = await store.RetryJob(jobId, time.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-        if (willRun)
+        await UiThread.Leave();
+
+        if (!await store.RetryJob(jobId, time.GetUtcNow(), cancellationToken))
         {
-            signal.Notify();
+            return false;
         }
 
-        return willRun;
+        signal.Notify();
+
+        return true;
     }
 
-    public async Task<IReadOnlyList<HandlerCursor>> GetCursors(string? handlerName = null, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<HandlerCursor>> GetCursors(
+        string? handlerName = null,
+        CursorState? state = null,
+        int limit = 100,
+        CancellationToken cancellationToken = default
+    )
     {
-        var handlerNames = handlerName is null
-            ? settings.Subscriptions.Select(subscription => subscription.Name).ToList()
-            : [KnownHandler(handlerName).Name];
+        await UiThread.Leave();
+
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
 
         var cursors = new List<HandlerCursor>();
-        foreach (var name in handlerNames)
+
+        foreach (var name in NamesOf(handlerName).Order(StringComparer.Ordinal))
         {
-            cursors.AddRange(await store.LoadCursors(name, cancellationToken).ConfigureAwait(false));
+            var query = new CursorQuery(name, state, null, limit - cursors.Count);
+
+            if (query.MaxCount == 0)
+            {
+                break;
+            }
+
+            cursors.AddRange(await store.FindCursors(query, cancellationToken));
         }
 
-        return cursors
-            .OrderBy(cursor => cursor.HandlerName, StringComparer.Ordinal)
-            .ThenBy(cursor => cursor.Stream, StringComparer.Ordinal)
-            .ToList();
+        return cursors;
     }
 
     public async Task Retry(string handlerName, string stream, CancellationToken cancellationToken = default)
     {
-        var cursor = await ExistingCursor(KnownHandler(handlerName), stream, cancellationToken).ConfigureAwait(false);
-        await Change([Cleared(cursor)], cursor.HandlerName, cancellationToken).ConfigureAwait(false);
+        await UiThread.Leave();
+
+        var cursor = await LoadExistingCursor(FindHandler(handlerName), stream, cancellationToken);
+
+        await Change(CatchUpFrom(cursor, cursor.Position), cancellationToken);
     }
 
     public async Task<int> RetryFailed(string? handlerName = null, CancellationToken cancellationToken = default)
     {
-        var handlerNames = handlerName is null
-            ? settings.Subscriptions.Select(subscription => subscription.Name).ToList()
-            : [KnownHandler(handlerName).Name];
+        await UiThread.Leave();
 
         var retried = 0;
-        foreach (var name in handlerNames)
+
+        foreach (var name in NamesOf(handlerName))
         {
-            var cursors = await store.LoadCursors(name, cancellationToken).ConfigureAwait(false);
-            var failed = cursors.Where(cursor => cursor.State == CursorState.Failed).Select(Cleared).ToList();
-            if (failed.Count > 0)
-            {
-                await Change(failed, name, cancellationToken).ConfigureAwait(false);
-                retried += failed.Count;
-            }
+            retried += await store.RetryFailedCursors(name, cancellationToken);
         }
+
+        signal.Notify();
 
         return retried;
     }
 
     public async Task Skip(string handlerName, string stream, CancellationToken cancellationToken = default)
     {
-        var subscription = KnownHandler(handlerName);
-        var cursor = await ExistingCursor(subscription, stream, cancellationToken).ConfigureAwait(false);
-        var waiting = await NextHandledEvent(subscription, cursor, cancellationToken).ConfigureAwait(false)
+        await UiThread.Leave();
+
+        var handler = FindHandler(handlerName);
+
+        var cursor = await LoadExistingCursor(handler, stream, cancellationToken);
+
+        var waitingEvent = await FindNextEventToHandle(handler, cursor, cancellationToken)
             ?? throw new InvalidOperationException($"Handler '{handlerName}' has no waiting event in stream '{stream}'.");
 
-        await Change([Cleared(cursor) with { Position = waiting.StreamPosition }], subscription.Name, cancellationToken).ConfigureAwait(false);
+        await Change(CatchUpFrom(cursor, waitingEvent.StreamPosition), cancellationToken);
     }
 
     public async Task Rewind(string handlerName, CancellationToken cancellationToken = default)
     {
-        var subscription = KnownHandler(handlerName);
-        var cursors = await store.LoadCursors(subscription.Name, cancellationToken).ConfigureAwait(false);
-        var rewound = cursors.Select(cursor => Cleared(cursor) with { Position = 0 }).ToList();
-        await Change(rewound, subscription.Name, cancellationToken).ConfigureAwait(false);
-    }
+        await UiThread.Leave();
 
-    private async Task Change(IReadOnlyList<HandlerCursor> cursors, string handlerName, CancellationToken cancellationToken)
-    {
-        await store.ChangeCursors(handlerName, cursors, cancellationToken).ConfigureAwait(false);
+        await store.ResetHandler(FindHandler(handlerName).Name, cancellationToken);
+
         signal.Notify();
     }
 
-    private async Task<HandlerCursor> ExistingCursor(Subscription subscription, string stream, CancellationToken cancellationToken)
+    private async Task Change(HandlerCursor cursor, CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(stream);
-        var cursors = await store.LoadCursors(subscription.Name, cancellationToken).ConfigureAwait(false);
-        return cursors.FirstOrDefault(cursor => cursor.Stream == stream)
-            ?? throw new InvalidOperationException($"Handler '{subscription.Name}' has no cursor for stream '{stream}'.");
+        await store.ChangeCursor(cursor, cancellationToken);
+
+        signal.Notify();
     }
 
-    private async Task<StoredEvent?> NextHandledEvent(Subscription subscription, HandlerCursor cursor, CancellationToken cancellationToken)
+    private async Task<HandlerCursor> LoadExistingCursor(RegisteredHandler handler, string stream, CancellationToken cancellationToken)
     {
-        var after = cursor.Position;
+        ArgumentException.ThrowIfNullOrWhiteSpace(stream);
+
+        var cursors = await store.LoadCursors(handler.Name, [stream], cancellationToken);
+
+        return cursors.Count > 0
+            ? cursors[0]
+            : throw new InvalidOperationException($"Handler '{handler.Name}' has no cursor for stream '{stream}'.");
+    }
+
+    private async Task<StoredEvent?> FindNextEventToHandle(RegisteredHandler handler, HandlerCursor cursor, CancellationToken cancellationToken)
+    {
+        var afterPosition = cursor.Position;
+
         while (true)
         {
-            var page = await store.ReadStream(cursor.Stream, after, StreamPageSize, cancellationToken).ConfigureAwait(false);
-            var handled = page.FirstOrDefault(stored => subscription.Handles(stored.EventName));
-            if (handled is not null || page.Count < StreamPageSize)
+            var events = await store.ReadStream(cursor.Stream, afterPosition, StreamPageSize, cancellationToken);
+            var eventToHandle = events.FirstOrDefault(storedEvent => handler.Handles(storedEvent.EventName));
+
+            if (eventToHandle is not null || events.Count < StreamPageSize)
             {
-                return handled;
+                return eventToHandle;
             }
 
-            after = page[^1].StreamPosition;
+            afterPosition = events[^1].StreamPosition;
         }
     }
 
-    private Subscription KnownHandler(string handlerName)
+    private IEnumerable<string> NamesOf(string? handlerName)
+    {
+        return handlerName is null
+            ? settings.Handlers.Select(handler => handler.Name)
+            : [FindHandler(handlerName).Name];
+    }
+
+    private RegisteredHandler FindHandler(string handlerName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handlerName);
-        return settings.Subscriptions.FirstOrDefault(subscription => subscription.Name == handlerName)
+
+        return settings.Handlers.FirstOrDefault(handler => handler.Name == handlerName)
             ?? throw new ArgumentException($"No handler is named '{handlerName}'.", nameof(handlerName));
     }
 
-    private static HandlerCursor Cleared(HandlerCursor cursor)
+    private static HandlerCursor CatchUpFrom(HandlerCursor cursor, long position)
     {
-        return cursor with { State = CursorState.Active, Attempts = 0, LastError = null, RetryAt = null };
+        return cursor with { Position = position, State = CursorState.CatchingUp, Attempts = 0, LastError = null, RetryAt = null };
     }
 }

@@ -20,7 +20,10 @@
   <ItemGroup>
     <InternalsVisibleTo Include="PulseSharp.Tests" />
     <InternalsVisibleTo Include="PulseSharp.Testing" />
+    <InternalsVisibleTo Include="PulseSharp.PostgreSql" />
+    <InternalsVisibleTo Include="PulseSharp.Sqlite" />
     <InternalsVisibleTo Include="PulseSharp.Sync" />
+    <InternalsVisibleTo Include="PulseSharp.Sync.Server" />
   </ItemGroup>
 
 </Project>

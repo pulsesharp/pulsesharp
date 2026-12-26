@@ -69,6 +69,11 @@ pulse.AddHandler<SaleRefunded, SaleLedger>();
 
 In a stream with *completed → refunded → completed*, the ledger sees exactly that order.
 
+### Adding a handler to an app with a history
+
+- A **new handler** (a new name) starts at the first event ever stored and works through the whole history.
+- An **existing handler** that you add an event type to goes on from where it is: it gets the new type **from now on**, not the older events of that type (after a crash, a few from the last seconds are possible). To handle those too, [rewind](/guide/failures#rewind) it, or give it a new name. Both handle everything again.
+
 ## The event context
 
 Every handler receives an `EventContext`:
@@ -80,6 +85,7 @@ Every handler receives an `EventContext`:
 | `Stream`, `StreamPosition` | Where the event is (position starts at 1) |
 | `Origin` | The node that emitted it |
 | `EmittedAt` | When it was emitted |
+| `Metadata` | The [metadata](/guide/events#metadata) it was emitted with, or an empty list |
 | `HandlerName` | The handler receiving it |
 | `Attempt` | 1 on the first try, higher on retries |
 
@@ -93,7 +99,7 @@ Every handler receives an `EventContext`:
 pulse.Advanced.MaxParallelStreams = 8;
 ```
 
-A higher value helps handlers that wait on something, such as a web call or a slow query, because that many streams can wait at the same time. Each stream in progress may use a database connection, so keep `MaxParallelStreams` times the number of handlers below your connection pool size.
+A higher value helps handlers that wait on something, such as a web call or a slow query, because that many streams can wait at the same time. When your handlers use a database themselves, each stream in progress may need one of **your** connections. Keep `MaxParallelStreams` times the number of handlers below the size of your connection pool, or handlers wait for each other.
 
 ## A handler that takes too long
 

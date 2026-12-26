@@ -3,31 +3,10 @@ using PulseSharp.Sync.Server;
 
 namespace PulseSharp;
 
-/// <summary>
-/// Adds the server side of PulseSharp sync.
-/// </summary>
+/// <summary>Adds the server side of sync.</summary>
 public static class PulseSharpSyncServerExtensions
 {
-    /// <summary>
-    /// Lets devices sync with this app: they send the events they emit, and receive this app's events.
-    /// Map the endpoint with <c>app.MapPulseSharpSync()</c>.
-    /// </summary>
-    /// <param name="pulse">The PulseSharp builder.</param>
-    /// <param name="configure">Says which nodes may sync and what they may receive.</param>
-    /// <returns>The builder.</returns>
-    /// <exception cref="InvalidOperationException">No node is allowed, or the sync server is added twice.</exception>
-    /// <example>
-    /// <code>
-    /// builder.Services.AddPulseSharp(pulse =>
-    /// {
-    ///     pulse.UsePostgreSql(connectionString);
-    ///     pulse.Node = "cloud";
-    ///     pulse.UseSyncServer(server => server.AllowNode("till-1", tillKey).PushStreams(node => [$"Sale-{node}-"]));
-    /// });
-    ///
-    /// app.MapPulseSharpSync();
-    /// </code>
-    /// </example>
+    /// <summary>Lets devices sync with this app. Add the address with <c>app.MapPulseSharpSync()</c>.</summary>
     public static PulseSharpBuilder UseSyncServer(this PulseSharpBuilder pulse, Action<SyncServerOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(pulse);
@@ -39,6 +18,7 @@ public static class PulseSharpSyncServerExtensions
         }
 
         var options = new SyncServerOptions();
+
         configure(options);
 
         if (options.Nodes.Count == 0 && options.NodeFromUser is null)
@@ -62,8 +42,7 @@ public static class PulseSharpSyncServerExtensions
         }
 
         pulse.Services.AddSingleton(new SyncServerSetup(options, () => pulse.Node));
+
         return pulse;
     }
 }
-
-internal sealed record SyncServerSetup(SyncServerOptions Options, Func<string> Node);

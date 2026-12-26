@@ -27,12 +27,25 @@ function sourceFiles(directory) {
   })
 }
 
+const typePattern = /^public\s+(?:(?:sealed|abstract|static|readonly|partial)\s+)*(?:record struct|record|class|interface|enum|struct)\s+(\w+)(<[^>]+>)?/gm
+
+function typeParameterNames(list = '') {
+  return list.replace(/\[[^\]]*\]|[<>]|\b(?:in|out)\b/g, '').split(',').map((name) => name.trim()).filter(Boolean)
+}
+
 function readDeclarations(packageId) {
   const declarations = new Map()
-  const pattern = /^public\s+(?:(?:sealed|abstract|static|readonly|partial)\s+)*(?:record struct|record|class|interface|enum|struct)\s+(\w+)/gm
   for (const file of sourceFiles(join(root, 'src', packageId))) {
-    for (const match of readFileSync(file, 'utf8').matchAll(pattern)) {
-      declarations.set(match[1], match[0])
+    const source = readFileSync(file, 'utf8')
+    for (const match of source.matchAll(typePattern)) {
+      const recordValues = / record /.test(match[0]) && source.slice(match.index + match[0].length).match(/^\([^)]*\)/)?.[0]
+      declarations.set(match[1], {
+        text: match[0] + (recordValues || ''),
+        typeParameters: typeParameterNames(match[2]),
+        isRecordWithValues: Boolean(recordValues),
+        genericMethods: [...source.matchAll(/^\s+\/\/\/ [^\n]*\n[^\n]*?\b(\w+)<([^\n<>]*)>\(/gm)]
+          .map(([, name, list]) => ({ name, typeParameters: typeParameterNames(list) }))
+      })
     }
   }
   return declarations
@@ -49,9 +62,10 @@ function readHiddenMethods(packageId) {
   return hidden
 }
 
-function shortTypeName(fullName, methodTypeParameters = []) {
+function shortTypeName(fullName, methodTypeParameters = [], typeParameters = []) {
   let text = fullName
     .replace(/``(\d+)/g, (_, index) => methodTypeParameters[Number(index)] ?? `T${index}`)
+    .replace(/^`(\d+)|([{,])`(\d+)/g, (_, whole, before = '', inner) => before + typeParameters[Number(whole ?? inner)])
     .replace(/`(\d+)/g, '')
   text = text.replace(/System\.Nullable\{([^{}]+)\}/g, (_, inner) => `${inner}?`)
   text = text.replace(/[\w.]+/g, (path) => {
@@ -152,16 +166,24 @@ function createRenderer(typePages) {
   }
 }
 
-function memberTitle(member, typeName) {
-  const typeParameters = tagValues(member.body, 'typeparam').map((value) => value.name)
+function memberTitle(member, typeName, declaration) {
   if (member.kind === 'P' || member.kind === 'F') return member.name
-  const genericArity = Number(member.name.match(/``(\d+)$/)?.[1] ?? 0)
+  const isGeneric = /``\d+$/.test(member.name)
   const methodName = member.name === '#ctor' ? typeName : member.name.replace(/``\d+$/, '')
-  const generics = genericArity ? `<${typeParameters.slice(0, genericArity).join(', ')}>` : ''
+  const typeParameters = isGeneric ? takeTypeParameters(declaration, methodName) : []
+  const generics = isGeneric ? `<${typeParameters.join(', ')}>` : ''
   const parameters = member.parameterList
-    ? splitParameters(member.parameterList).map((parameter) => shortTypeName(parameter, typeParameters)).join(', ')
+    ? splitParameters(member.parameterList).map((parameter) => shortTypeName(parameter, typeParameters, declaration.typeParameters)).join(', ')
     : ''
   return `${methodName}${generics}(${parameters})`
+}
+
+function takeTypeParameters(declaration, methodName) {
+  const index = declaration.genericMethods.findIndex((method) => method.name === methodName)
+  if (index < 0) {
+    throw new Error(`No generic method ${methodName} found in the source.`)
+  }
+  return declaration.genericMethods.splice(index, 1)[0].typeParameters
 }
 
 function table(rows, header) {
@@ -189,7 +211,7 @@ function renderMemberDetails(body, render) {
 }
 
 const parsed = packages.map((pkg) => {
-  const path = join(root, 'src', pkg.id, 'bin', 'Release', 'net8.0', `${pkg.id}.xml`)
+  const path = join(root, 'src', pkg.id, 'bin', 'Release', 'net10.0', `${pkg.id}.xml`)
   if (!existsSync(path)) {
     throw new Error(`Missing ${path}. Run "dotnet build -c Release" first.`)
   }
@@ -220,12 +242,14 @@ for (const pkg of parsed) {
     const typeName = type.name.replace(/`\d+$/, '')
     page += `## ${typeName}\n\n`
     const declaration = pkg.declarations.get(typeName)
-    if (declaration) page += '```csharp\n' + declaration + '\n```\n\n'
+    page += '```csharp\n' + declaration.text + '\n```\n\n'
     page += renderMemberDetails(type.body, render)
 
-    const members = pkg.members.filter((member) => member.kind !== 'T' && member.typeFullName === type.typeFullName)
+    const members = pkg.members
+      .filter((member) => member.kind !== 'T' && member.typeFullName === type.typeFullName)
+      .filter((member) => !declaration.isRecordWithValues || (member.name !== '#ctor' && member.kind !== 'P'))
     for (const member of members) {
-      page += `### \`${memberTitle(member, typeName)}\`\n\n`
+      page += `### \`${memberTitle(member, typeName, declaration)}\`\n\n`
       page += renderMemberDetails(member.body, render)
     }
   }

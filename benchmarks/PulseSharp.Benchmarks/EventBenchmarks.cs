@@ -18,6 +18,7 @@ public class EventBenchmarks
         await using var services = new ServiceCollection()
             .AddPulseSharp(pulse => pulse.UseInMemory())
             .BuildServiceProvider();
+
         var pulse = services.GetRequiredService<IPulse>();
 
         for (var number = 0; number < EventCount; number++)
@@ -46,9 +47,11 @@ public class EventBenchmarks
 
         var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
+
         builder.Services.AddPulseSharp(pulse =>
         {
             pulse.UseInMemory();
+
             for (var handler = 0; handler < handlerCount; handler++)
             {
                 pulse.On<BenchmarkEvent>($"handler-{handler}", (_, _, _) =>
@@ -65,6 +68,7 @@ public class EventBenchmarks
 
         using var host = builder.Build();
         await host.StartAsync();
+
         var pulse = host.Services.GetRequiredService<IPulse>();
 
         for (var number = 0; number < EventCount; number++)
@@ -73,6 +77,7 @@ public class EventBenchmarks
         }
 
         await allDelivered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
         await host.StopAsync();
     }
 }

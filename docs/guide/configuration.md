@@ -30,7 +30,7 @@ You rarely need these. They live under `pulse.Advanced` so the everyday settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `PollInterval` | 1 second | How often handlers and workers check for work when nothing wakes them. Also the heartbeat that renews the claims on handlers and running jobs: after a crash, a handler is taken over after 10 poll intervals (at least 10 seconds) and a job after 30 (at least 30 seconds) |
+| `PollInterval` | 1 second | How often handlers and jobs check for new work. With PostgreSQL they are told at once and hardly ask at all: one small query for all of them together, every 3 seconds, or every `PollInterval` if that is longer. After a crash, a handler is taken over after 10 poll intervals (at least 10 seconds) and a job after 30 (at least 30 seconds). While the database can't be reached, the wait doubles each time, up to 30 seconds |
 | `MaxParallelStreams` | `8` | Streams one handler works on at the same time |
 | `MaxParallelJobs` | `4` | Jobs this app instance runs at the same time |
 | `KeepFinishedJobs` | 7 days | How long to keep jobs that succeeded or were cancelled. Failed jobs are kept until retried. `null` keeps every job |
@@ -45,8 +45,7 @@ Choose one inside `AddPulseSharp(pulse => …)`:
 | Method | Store |
 |---|---|
 | `UseSqlite("app.db")` | SQLite file (a file name or a full connection string) - durable, for desktop, mobile and small servers (`PulseSharp.Sqlite`). See [Stores](/guide/stores) |
-| `UsePostgreSql(connectionString, schema)` | PostgreSQL, several app instances (`PulseSharp.PostgreSql`, schema `pulsesharp` by default). See [Stores](/guide/stores#postgresql) |
-| `UseStore(store)` | Your own `IPulseStore` implementation |
+| `UsePostgreSql(connectionString, schema, migrateAtStart)` | PostgreSQL, several app instances (`PulseSharp.PostgreSql`, schema `pulsesharp` by default). With `migrateAtStart: false` the app does not create or upgrade its tables. See [Stores](/guide/stores#postgresql) |
 
 For tests, `PulseSharp.Testing` adds `UseInMemory()`, a store that keeps everything in memory. See [Testing](/guide/testing).
 
@@ -70,6 +69,7 @@ It refuses to start - with a message that says what to fix - when:
 - no store is chosen,
 - two handlers share a name, or two event types or two job types share a name,
 - a job type has two handlers,
+- the database can't be reached,
 - a setting is out of range,
 - `AddPulseSharp` is called twice.
 

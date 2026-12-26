@@ -18,13 +18,13 @@ trim_trailing_whitespace = false
 # Braces on every block
 csharp_prefer_braces = true:warning
 
-# Block bodies over expression bodies
+# Block bodies for methods, => for properties that only return a value
 csharp_style_expression_bodied_methods = false:warning
 csharp_style_expression_bodied_constructors = false:warning
 csharp_style_expression_bodied_operators = false:warning
-csharp_style_expression_bodied_properties = false:warning
-csharp_style_expression_bodied_indexers = false:warning
-csharp_style_expression_bodied_accessors = false:warning
+csharp_style_expression_bodied_properties = true:warning
+csharp_style_expression_bodied_indexers = true:warning
+csharp_style_expression_bodied_accessors = true:warning
 csharp_style_expression_bodied_local_functions = false:warning
 csharp_style_expression_bodied_lambdas = when_on_single_line:suggestion
 
@@ -33,6 +33,13 @@ csharp_style_namespace_declarations = file_scoped:warning
 csharp_new_line_before_open_brace = all
 csharp_using_directive_placement = outside_namespace:warning
 dotnet_sort_system_directives_first = true
+
+# No unused using directives
+dotnet_diagnostic.IDE0005.severity = warning
+
+# A parameter has a comment only when its name does not say enough
+dotnet_diagnostic.CS1573.severity = none
+dotnet_diagnostic.CS1712.severity = none
 
 # Language preferences
 csharp_style_var_when_type_is_apparent = true:suggestion
@@ -69,3 +76,37 @@ dotnet_naming_symbols.private_fields.applicable_kinds = field
 dotnet_naming_symbols.private_fields.applicable_accessibilities = private
 dotnet_naming_style.underscore_camel.required_prefix = _
 dotnet_naming_style.underscore_camel.capitalization = camel_case
+
+# Public types stay in the namespace that apps already use, whatever their folder
+[src/{**Extensions,**PulseSharpPostgreSql,PulseSharp/{Setup,Control}/**,PulseSharp/Stores/{Events,Handlers,Jobs,Sync}/**,PulseSharp.Abstractions/**,PulseSharp.Testing/{Fakes,Checks}/**}.cs]
+dotnet_diagnostic.IDE0130.severity = none
+resharper_check_namespace_highlighting = none
+
+# NpgsqlDbType.Array | NpgsqlDbType.Text is how Npgsql names the type of a list
+[src/PulseSharp.PostgreSql/**.cs]
+resharper_bitwise_operator_on_enum_without_flags_highlighting = none
+
+# All tests share one namespace
+[tests/PulseSharp.Tests/**.cs]
+dotnet_diagnostic.IDE0130.severity = none
+resharper_check_namespace_highlighting = none
+
+# A library: apps use what looks unused in this solution
+[*.cs]
+resharper_not_accessed_positional_property_global_highlighting = none
+resharper_unused_auto_property_accessor_global_highlighting = none
+resharper_auto_property_can_be_made_get_only_global_highlighting = none
+resharper_property_can_be_made_init_only_global_highlighting = none
+resharper_unused_method_return_value_global_highlighting = none
+resharper_unused_member_global_highlighting = none
+resharper_class_never_instantiated_global_highlighting = none
+resharper_class_with_virtual_members_never_inherited_global_highlighting = none
+
+# Test types that are only read as JSON
+[tests/**.cs]
+resharper_not_accessed_positional_property_local_highlighting = none
+resharper_unused_auto_property_accessor_local_highlighting = none
+
+# These members are documented on the interface they implement
+[src/PulseSharp.Testing/{Fakes/FakeJobContext,Fakes/FakePulse,PulseTestHost}.cs]
+dotnet_diagnostic.CS1591.severity = none

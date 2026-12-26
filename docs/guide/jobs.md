@@ -19,7 +19,7 @@ public sealed record ExportReport(DateOnly Day);
 
 ## Add the handler
 
-Inline, with the job context (for [progress](#progress)) and a cancellation token:
+Inline, with the job context (for [progress](#report-progress)) and a cancellation token:
 
 ```csharp
 pulse.OnJob<ExportReport>(async (job, context, ct) =>
@@ -65,8 +65,10 @@ await pulse.Enqueue(new ExportReport(today), new EnqueueOptions { RunAt = tonigh
 
 `EnqueueOptions.Transaction` saves the job inside your database transaction, like [events](/guide/events#saving-data-and-the-event-together).
 
+`EnqueueOptions.Metadata` saves small facts next to the job, and `context.Metadata` gives them to the job handler. It works like the [metadata of events](/guide/events#metadata).
+
 ::: info Precision
-Delayed and retrying jobs are picked up on the next check, so they start within about one `Advanced.PollInterval` (default 1 second) of `RunAt`.
+With PostgreSQL, delayed and retrying jobs start right at `RunAt`. With SQLite they are picked up on the next check, within about one `Advanced.PollInterval` (default 1 second) of `RunAt`.
 :::
 
 ## Report progress
@@ -86,7 +88,7 @@ pulse.OnJob<ImportProducts>(async (job, context, ct) =>
 });
 ```
 
-Report every few items, not every item. `JobContext` also gives `JobId`, `JobName` and `Attempt`.
+Report every few items, not every item. `JobContext` also gives `JobId`, `JobName`, `Attempt` and `Metadata`.
 
 ## Follow, cancel and retry jobs
 

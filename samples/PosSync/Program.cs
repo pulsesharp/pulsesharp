@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using PulseSharp;
 using PulseSharp.Sync;
 
-const string CloudAddress = "http://127.0.0.1:5288";
+const string cloudAddress = "http://127.0.0.1:5288";
 var folder = Path.Combine(Path.GetTempPath(), "pulsesharp-possync");
 if (Directory.Exists(folder))
 {
@@ -48,77 +48,80 @@ async Task<IHost> StartTill(string name)
 {
     var builder = Host.CreateApplicationBuilder();
     builder.Logging.ClearProviders();
+
     builder.Services.AddPulseSharp(pulse =>
     {
         pulse.UseSqlite(Path.Combine(folder, $"{name}.db"));
         pulse.Node = name;
+
         pulse.UseSync(sync =>
         {
-            sync.Server = new Uri($"{CloudAddress}/pulse/sync");
+            sync.Server = new Uri($"{cloudAddress}/pulse/sync");
             sync.ApiKey = $"{name}-secret";
         });
 
         pulse.On<PriceChanged>("prices", (price, _, _) =>
         {
             Console.WriteLine($"  [{name}] New price for {price.Sku}: {price.Price:0.00}");
+
             return Task.CompletedTask;
         });
+
         pulse.On<StockWentNegative>("stock-warnings", (stock, _, _) =>
         {
             Console.WriteLine($"  [{name}] Warning: {stock.Sku} was sold {-stock.Left} more time(s) than in stock");
+
             return Task.CompletedTask;
         });
     });
 
     var host = builder.Build();
     await host.StartAsync();
+
     return host;
 }
 
 async Task<WebApplication> StartCloud()
 {
-    var stock = new ConcurrentDictionary<string, int>(StringComparer.Ordinal) { ["coffee"] = 1, ["tea"] = 10 };
-    WebApplication? app = null;
-
     var builder = WebApplication.CreateBuilder();
     builder.Logging.ClearProviders();
-    builder.WebHost.UseUrls(CloudAddress);
+    builder.WebHost.UseUrls(cloudAddress);
+    builder.Services.AddSingleton<Stock>();
+
     builder.Services.AddPulseSharp(pulse =>
     {
         pulse.UseSqlite(Path.Combine(folder, "cloud.db"));
         pulse.Node = "cloud";
+
         pulse.UseSyncServer(server => server
             .AllowNode("till-1", "till-1-secret")
             .AllowNode("till-2", "till-2-secret")
             .PushStreams(node => [$"Sale-{node}-"]));
 
-        pulse.On<SaleCompleted>("stock", async (sale, _, _) =>
-        {
-            var left = stock.AddOrUpdate(sale.Sku, -sale.Quantity, (_, current) => current - sale.Quantity);
-            Console.WriteLine($"  [cloud]  {sale.Till} sold {sale.Quantity} x {sale.Sku} for {sale.Total:0.00} (stock left: {left})");
-            if (left < 0)
-            {
-                await app!.Services.GetRequiredService<IPulse>().Emit(new StockWentNegative(sale.Sku, left));
-            }
-        });
+        pulse.AddHandler<SaleCompleted, TakeFromStock>();
     });
 
-    app = builder.Build();
+    var app = builder.Build();
     app.MapPulseSharpSync();
+
     await app.StartAsync();
-    Console.WriteLine($"  [cloud]  Listening on {CloudAddress}");
+
+    Console.WriteLine($"  [cloud]  Listening on {cloudAddress}");
+
     return app;
 }
 
 static async Task Sell(IHost till, string name, SaleCompleted sale)
 {
     await till.Services.GetRequiredService<IPulse>().Emit($"Sale-{name}-{Guid.NewGuid():N}", sale);
+
     Console.WriteLine($"  [{name}] Sold {sale.Quantity} x {sale.Sku} for {sale.Total:0.00}");
 }
 
 static async Task SyncNow(IHost till, string name)
 {
     var status = await till.Services.GetRequiredService<IPulseSync>().SyncNow();
+
     Console.WriteLine(status.Online
         ? $"  [{name}] Synced with the cloud"
         : $"  [{name}] Offline, the sale is kept: {status.LastError}");
@@ -129,3 +132,29 @@ public sealed record SaleCompleted(string Till, string Sku, int Quantity, decima
 public sealed record PriceChanged(string Sku, decimal Price);
 
 public sealed record StockWentNegative(string Sku, int Left);
+
+public sealed class Stock
+{
+    private readonly ConcurrentDictionary<string, int> _left = new(StringComparer.Ordinal) { ["coffee"] = 1, ["tea"] = 10 };
+
+    public int Take(string sku, int quantity)
+    {
+        return _left.AddOrUpdate(sku, -quantity, (_, left) => left - quantity);
+    }
+}
+
+[HandlerName("stock")]
+public sealed class TakeFromStock(Stock stock, IPulse pulse) : IEventHandler<SaleCompleted>
+{
+    public async Task Handle(SaleCompleted sale, EventContext context, CancellationToken cancellationToken)
+    {
+        var left = stock.Take(sale.Sku, sale.Quantity);
+
+        Console.WriteLine($"  [cloud]  {sale.Till} sold {sale.Quantity} x {sale.Sku} for {sale.Total:0.00} (stock left: {left})");
+
+        if (left < 0)
+        {
+            await pulse.Emit(new StockWentNegative(sale.Sku, left), cancellationToken);
+        }
+    }
+}

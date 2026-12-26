@@ -44,9 +44,15 @@ await pulse.Emit("Sale-" + sale.Id, new SaleCompleted(sale.Id, sale.Total));
 
 Now a problem with one sale never holds up the others, and different sales are handled in parallel.
 
+::: tip Limits
+A stream name can have up to 500 characters. The names of events, jobs and handlers can have up to 200.
+
+The character `\0` can't be saved, because PostgreSQL does not allow it. `Emit` and `Enqueue` refuse it with an `ArgumentException`. It sometimes comes with text from a scanner or a card reader: remove it there with `text.Replace("\0", "")`.
+:::
+
 ### How many streams?
 
-PulseSharp remembers how far each handler has got in each stream (its cursor) and keeps that for good. A stream per sale therefore leaves one small row per handler for every sale, forever, and the engine keeps the streams it has seen in memory while the app runs. That is fine for things you create now and then, like customers or documents. For a high volume of events, use a coarser stream, for example one per till and day:
+PulseSharp remembers how far each handler has got in each stream (its cursor) and keeps that for good. A stream per sale therefore leaves one small row per handler for every sale, forever. The engine does not keep them all in memory: it forgets streams with nothing to do. That is fine for things you create now and then, like customers or documents. For a high volume of events, use a coarser stream, for example one per till and day:
 
 ```csharp
 await pulse.Emit($"Sale-{till}-{DateTime.UtcNow:yyyy-MM-dd}", new SaleCompleted(sale.Id, sale.Total));
@@ -77,13 +83,7 @@ Some events are about the whole app rather than one entity - settings, navigatio
 ```csharp
 public sealed record SettingsStream(DateOnly Date) : DailyStreamName(Date)
 {
-    protected override string Category
-    {
-        get
-        {
-            return "Settings";
-        }
-    }
+    protected override string Category => "Settings";
 }
 
 await pulse.Emit(new SettingsStream(DateOnly.FromDateTime(DateTime.UtcNow)), new SettingChanged("theme", "dark"));
@@ -110,6 +110,40 @@ var result = await pulse.EmitAll("Menu", events, options);
 
 A good use is putting the first data in place when an app starts: with `NoStream`, two app instances starting at the same time save it once, and a crash can never leave it half done.
 
+## Metadata
+
+Metadata is a small list of facts next to the event, such as the user or the shop. The event says **what** happened; metadata says something **about** it, so you don't need the same fields in every event:
+
+```csharp
+var options = new EmitOptions
+{
+    Metadata = new Dictionary<string, string> { ["user"] = user.Id, ["shop"] = shop.Id }
+};
+
+await pulse.Emit(new SaleStream(sale.Id), new SaleCompleted(sale.Id, sale.Total), options, ct);
+```
+
+A handler reads it from the context:
+
+```csharp
+public sealed class SendReceipt(IPulse pulse) : IEventHandler<SaleCompleted>
+{
+    public async Task Handle(SaleCompleted sale, EventContext context, CancellationToken ct)
+    {
+        var shopId = context.Metadata.GetValueOrDefault("shop");
+
+        await pulse.Enqueue(new EmailReceipt(sale.SaleId, shopId), new EnqueueOptions { Metadata = context.Metadata }, ct);
+    }
+}
+```
+
+- What a handler emits or enqueues does **not** get the metadata by itself. Pass `context.Metadata` on, as above.
+- With `EmitAll`, every event of the group gets the same metadata.
+- Without metadata, `context.Metadata` is empty, never `null`.
+- There can be up to 20 keys. A key can have up to 100 characters, and a value up to 500. More is refused with an `ArgumentException`.
+- PulseSharp gives no meaning to it. Filtering your data by shop, for example, is up to your app.
+- A server does not save the metadata a device sends, unless you [say what to save](/guide/sync#metadata-from-a-device).
+
 ## The emit result
 
 `Emit` returns the event's id and position:
@@ -126,7 +160,7 @@ public sealed class Checkout(IPulse pulse)
 }
 ```
 
-When `Emit` returns, the event is stored. Handlers receive it in the background.
+When `Emit` returns, the event is stored. Handlers receive it in the background. When the event can't be stored, for example because the database is down, `Emit` throws. See [When the database is down](/guide/failures#when-the-database-is-down).
 
 ## Expected version (optimistic concurrency)
 

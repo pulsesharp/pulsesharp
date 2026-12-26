@@ -48,7 +48,7 @@ That makes them easy to synchronise. Two sides only need to **exchange the event
 ## Principles
 
 1. **Lightweight.** Small packages, few dependencies, opt-in features.
-2. **Any database, any app.** The engine depends on a small store contract, never on a specific database or web framework.
+2. **Your database, any app.** It keeps everything in the SQLite or PostgreSQL database you already have, and needs no web framework.
 3. **Honest guarantees.** Delivery is at-least-once, and each handler sees each stream in order. We say exactly what is guaranteed.
 4. **Plain words.** Emit, On, Enqueue, Stream, Cursor, Store, Sync, Monitor.
 5. **Built for sync from day one.** Even before sync ships, every event has a global id and an origin node, so sync never needs a breaking change.
@@ -65,5 +65,6 @@ That makes them easy to synchronise. Two sides only need to **exchange the event
 | 0.6 | API review before the stable release |
 | 0.7 | Hardening and simplifying: faster delivery, healing after crashes and outages, proven by tests that kill a real app |
 | 0.8 | One way to do each thing, safe for Native AOT, and tests that open databases made by an older version |
+| 0.9 | Ready for many millions of events: handlers remember their place, PostgreSQL saves side by side, an app with nothing to do costs almost nothing, and events and jobs can carry metadata |
 | 1.0 | Stable API: events, jobs, SQLite, PostgreSQL and sync |
 | 1.x | Monitor (a web UI for streams, cursors, jobs and sync), SQL Server, recurring jobs |

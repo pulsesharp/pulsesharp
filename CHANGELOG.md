@@ -2,7 +2,51 @@
 
 All notable changes to PulseSharp are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0-alpha] - 2026-12-27
+
+Ready for a history of many millions of events.
+
+### Added
+
+- PostgreSQL: the app can run with a database user that may not create or change tables. `PulseSharpPostgreSql.Migrate(ownerConnectionString, appRole: "shop_app")` creates and upgrades the tables in your own migration step and gives the app its rights, and `UsePostgreSql(connectionString, migrateAtStart: false)` only checks their version. Such an app can add events, but not change or delete them.
+- **Metadata**: small facts next to an event or a job, such as the user or the shop. Give it with `EmitOptions.Metadata` or `EnqueueOptions.Metadata`, and read it with `context.Metadata` in the handler. Up to 20 keys. Without metadata, an event or job takes almost no extra space.
+- Sync: a server does not save the metadata a device sends. `server.PushMetadata((node, sent) => ...)` says what to save instead. A device gets the metadata of the events it receives.
+- `PulseSharp.Testing`: `handler.Handle(...)` and `FakeJobContext` take `metadata`, and the recorded events and jobs have it in their `Options`.
+- `CursorState.CatchingUp`: the handler is working through a backlog of this stream, or the stream was just retried or skipped.
+- `IPulseControl.GetCursors` can filter by state: `GetCursors(state: CursorState.Failed)`.
+
+### Changed
+
+- **Breaking:** PulseSharp needs .NET 10. Microsoft ended the support of .NET 8 and .NET 9 in November 2026. Npgsql and Microsoft.Data.Sqlite are at version 10 too. An app on an older .NET can stay on 0.8.
+- **Breaking:** an app chooses a store with `UseSqlite`, `UsePostgreSql` or `UseInMemory`, and can no longer bring its own. `UseStore`, `SqliteStore`, `PostgreSqlStore` and everything in `PulseSharp.Stores` are internal now, so they can get better without breaking apps. Use the same version of all PulseSharp packages.
+- **Breaking:** the class `PulseSharpAdvanced` is now called `PulseSharpOptions`. Code that sets `pulse.Advanced.PollInterval` and the others stays the same.
+- **Breaking:** a stream name can have up to 500 characters, and the name of an event, a job or a handler up to 200. A longer name is refused, also from a device that syncs.
+- **Breaking:** `IPulseControl.GetCursors` returns at most 100 cursors unless you pass a `limit`. A class that implements `IPulseControl` must change the method.
+- **Breaking:** an existing handler that you add an event type to gets the events of that type from now on. Before, it could also get older ones after a restart. Rewind the handler, or give it a new name, to handle the whole history.
+- A database that can't be reached is asked less and less often, up to every 30 seconds, instead of every second. The log no longer fills up during an outage, and work starts at once when the database is back.
+- Called from the UI thread of a desktop app, every PulseSharp method leaves that thread once, right at the start. Saving to SQLite no longer holds up the screen, and an app that blocks on a call does not freeze.
+- Sync remembers how far it has looked, not only the last event it found, so a pull no longer looks at the same events of others again and again. On both databases, one index on events is no longer needed and is removed, which makes every save a little cheaper.
+- PostgreSQL: handling a backlog is up to four times faster when stream names are long, for example with an id in them. The list of names was sent in two parts, and the second part waited about 40 milliseconds.
+- A handler remembers fewer streams that have nothing to do (1,000 instead of 10,000), so it needs less memory.
+- **PostgreSQL: events of different streams are saved side by side.** Before, all saves of an app waited in one line, and a transaction held that line until it committed. Measured on one machine: 16 callers save about 6,000 events per second (it was 1,000), and 40 callers with 10 milliseconds of work after the emit save about 2,800 per second (it was 56). `EmitAll` in groups of 100 is slower: 33,000 per second (it was 53,000), because an event is now written twice.
+- **PostgreSQL:** a transaction that emits to several streams should do so in the same order everywhere in the app. Two transactions with the opposite order can block each other, and PostgreSQL stops one of them. An event emitted in your own transaction is handled about 25 to 50 milliseconds after the commit (it was 10 to 15).
+- **PostgreSQL: an app with nothing to do asks almost nothing.** All handlers and jobs of an app share one small query every 3 seconds, and otherwise wait to be told. Before, every handler asked the database about twice a second. Measured with 30 handlers and 5 job types: 0.3 queries per second (it was 62), 2 open connections (it was 25), and 0.24% of one processor core for PostgreSQL (it was 4.8%). A delayed job now starts right at its time. When a transaction stays open for more than a second after the emit, its events can take up to 3 seconds longer.
+- SQLite: an app that has nothing to do writes less. A handler's lease is renewed every few seconds instead of every second.
+- A handler saves its position in the whole log together with its cursors. A restart reads on from there; before, every start read the whole history again. With 10 million events on PostgreSQL, a restart took 36 seconds before a new event was handled, and now takes less than half a second.
+- Only a limited number of events waits in memory, and streams with nothing to do are forgotten. Before, memory grew with the number of waiting events and streams: a new handler on 1 million events used 535 MB, and now 70 MB.
+- PostgreSQL: a backlog spread over many streams is handled about five times faster, because the progress of many streams is saved in one statement. A backlog in only a few streams can be 10 to 30 percent slower than before, the price of the memory limit.
+- A slow stream, or one with a long backlog, no longer holds up the other streams of the same handler.
+- The SQLite and PostgreSQL tables are upgraded at the first start. That first start still reads the history once, because an older version saved no position: about 10 seconds per million events in our measurement on PostgreSQL. With several instances on PostgreSQL, update all of them together: an instance with an older version can no longer save events.
+- The help texts in your editor and the API reference are shorter: one simple sentence for each method. The examples are in the guides.
+- Inside the library, classes have simpler names, files are in folders by subject, and every SQL value has a type. Nothing changes for apps.
+
+### Fixed
+
+- An app instance that lost a handler and got it back later could go on from its old place, and handle events again that another instance had already handled.
+- PostgreSQL: an event with a very long event name or stream name (about 2,700 characters), for example from a device, stopped the delivery of all later events in that database. It is refused now.
+- PostgreSQL: the character `\0` could stop work. An event from a device with it was sent again and again, and the later events of that device waited behind it. And when a handler or a job failed with an error text that contained it, the failure could not be saved. Now the sync server refuses such an event and saves the others, the error text is saved with a visible `\0`, and `Emit` and `Enqueue` refuse data and stream names with this character on every database.
+- PostgreSQL: a user that owns the schema no longer needs the right to create schemas.
+- An app instance that had lost a handler to another instance, but did not know it yet, could still save its progress over the new owner's.
 
 ## [0.8.0-alpha] - 2026-10-31
 
@@ -178,7 +222,7 @@ First preview. Events only, with the in-memory store.
 
 - `IPulse.Enqueue` throws `NotSupportedException`. Jobs arrive in 0.2.
 
-[Unreleased]: https://github.com/pulsesharp/pulsesharp/compare/v0.8.0-alpha...HEAD
+[0.9.0-alpha]: https://github.com/pulsesharp/pulsesharp/compare/v0.8.0-alpha...v0.9.0-alpha
 [0.8.0-alpha]: https://github.com/pulsesharp/pulsesharp/compare/v0.7.0-alpha...v0.8.0-alpha
 [0.7.0-alpha]: https://github.com/pulsesharp/pulsesharp/compare/v0.6.0-alpha...v0.7.0-alpha
 [0.6.0-alpha]: https://github.com/pulsesharp/pulsesharp/compare/v0.5.0-alpha...v0.6.0-alpha

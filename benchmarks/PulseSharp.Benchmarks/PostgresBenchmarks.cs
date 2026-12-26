@@ -19,10 +19,13 @@ public class PostgresBenchmarks
     {
         _connectionString = Environment.GetEnvironmentVariable("PULSESHARP_TEST_POSTGRES")
             ?? throw new InvalidOperationException("Set PULSESHARP_TEST_POSTGRES to run the PostgreSQL benchmark.");
+
         _services = new ServiceCollection()
             .AddPulseSharp(pulse => pulse.UsePostgreSql(_connectionString, _schema))
             .BuildServiceProvider();
+
         _pulse = _services.GetRequiredService<IPulse>();
+
         await _pulse.Emit(new BenchmarkStream(0), new BenchmarkEvent(0));
     }
 
@@ -39,8 +42,10 @@ public class PostgresBenchmarks
     public async Task Cleanup()
     {
         await _services!.DisposeAsync();
+
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync();
+
         await using var command = new NpgsqlCommand($"DROP SCHEMA IF EXISTS \"{_schema}\" CASCADE;", connection);
         await command.ExecuteNonQueryAsync();
     }
